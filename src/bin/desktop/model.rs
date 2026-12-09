@@ -167,13 +167,50 @@ pub fn view(link: &Link, addr: &str) -> View {
 /// 进度 0.0-1.0。`elapsed` 是收到这份状态之后过去的秒数 —— 播放中要往前推，
 /// 否则一秒一次的轮询之间进度条是静止的。用的是本机的单调时钟差值，不是两台
 /// 机器的绝对时间，所以不受时钟偏移影响（同 `read_timeline` 的考虑）。
-pub fn progress(s: &State, elapsed: f64) -> Option<f64> {
+///
+/// `offset` 是尚未衰减完的纠偏量（秒），见 [`correction`]。
+pub fn progress(s: &State, elapsed: f64, offset: f64) -> Option<f64> {
     let (pos, dur) = (s.position?, s.duration?);
     if dur <= 0.0 || !s.present || s.mode != Mode::Smtc {
         return None;
     }
     let pos = if s.playing { pos + elapsed } else { pos };
-    Some((pos / dur).clamp(0.0, 1.0))
+    Some(((pos + offset) / dur).clamp(0.0, 1.0))
+}
+
+/// 纠偏量衰减到 0 所用的秒数。和网页的 SMOOTH_MS 对齐。
+pub const SMOOTH_SECS: f64 = 0.6;
+/// 差值小于这个数才平滑吸收，再大就当成真的跳了（换歌、别处拖了进度）。
+const SMOOTH_MAX_GAP: f64 = 1.5;
+
+/// 新快照到来时，本地已显示的位置（秒）减去新位置。
+///
+/// 新值几乎总比本地外推略小（网络延迟、两边时钟的细微误差），直接覆盖就是
+/// 进度条每秒往回抽一下。所以同一首歌、播放中、差得不多时，把差值记下来，
+/// 由 [`decay`] 在 `SMOOTH_SECS` 内衰减到 0；其余情况返回 0，即硬跳。
+pub fn correction(shown: Option<f64>, old: &State, new: &State) -> f64 {
+    let (Some(shown), Some(pos)) = (shown, new.position) else {
+        return 0.0;
+    };
+    let same = old.art_tag == new.art_tag
+        && matches!((old.duration, new.duration), (Some(a), Some(b)) if (a - b).abs() < 0.5);
+    let gap = shown - pos;
+    if same && new.playing && gap.abs() < SMOOTH_MAX_GAP {
+        gap
+    } else {
+        0.0
+    }
+}
+
+/// `since` 秒之后还剩多少纠偏量，线性衰减。
+pub fn decay(corr: f64, since: f64) -> f64 {
+    corr * (1.0 - since / SMOOTH_SECS).clamp(0.0, 1.0)
+}
+
+/// 本地此刻显示的位置（秒），供下一次 [`correction`] 用。无时间轴时为 `None`。
+pub fn shown_secs(s: &State, elapsed: f64, offset: f64) -> Option<f64> {
+    let dur = s.duration?;
+    progress(s, elapsed, offset).map(|p| p * dur)
 }
 
 /// 服务端/客户端的错误文本常带一段换行后的建议，单行显示只要第一行。
@@ -320,15 +357,15 @@ mod tests {
     #[test]
     fn progress_extrapolates_only_while_playing() {
         let s = smtc();
-        assert_eq!(progress(&s, 0.0), Some(0.05));
-        assert_eq!(progress(&s, 10.0), Some(0.1));
+        assert_eq!(progress(&s, 0.0, 0.0), Some(0.05));
+        assert_eq!(progress(&s, 10.0, 0.0), Some(0.1));
         let paused = State {
             playing: false,
             ..smtc()
         };
-        assert_eq!(progress(&paused, 10.0), Some(0.05));
+        assert_eq!(progress(&paused, 10.0, 0.0), Some(0.05));
         // 外推不越过结尾。
-        assert_eq!(progress(&s, 1000.0), Some(1.0));
+        assert_eq!(progress(&s, 1000.0, 0.0), Some(1.0));
     }
 
     #[test]
@@ -339,6 +376,7 @@ mod tests {
                     duration: None,
                     ..smtc()
                 },
+                0.0,
                 0.0
             ),
             None
@@ -349,6 +387,7 @@ mod tests {
                     duration: Some(0.0),
                     ..smtc()
                 },
+                0.0,
                 0.0
             ),
             None
@@ -359,9 +398,61 @@ mod tests {
                     mode: Mode::MediaKey,
                     ..smtc()
                 },
+                0.0,
                 0.0
             ),
             None
         );
+    }
+
+    // 新快照几乎总比本地外推略小。直接覆盖就是进度条每秒往回抽一下。
+    #[test]
+    fn small_drift_is_absorbed_not_snapped() {
+        let old = smtc(); // position 10, duration 200, playing, artTag abc
+        let new = State {
+            position: Some(10.8),
+            ..smtc()
+        };
+        // 本地已推到 11.0s，新值是 10.8s：差值 0.2 应被记为纠偏。
+        let corr = correction(Some(11.0), &old, &new);
+        assert!((corr - 0.2).abs() < 1e-9, "corr = {corr}");
+        // 刚收到时显示位置不变（11.0s），不往回跳。
+        let shown = shown_secs(&new, 0.0, corr).unwrap();
+        assert!((shown - 11.0).abs() < 1e-9, "shown = {shown}");
+        // 衰减完之后回到服务端的时间线上：10.8 + 0.6 = 11.4s。
+        let corr_later = decay(corr, SMOOTH_SECS);
+        assert_eq!(corr_later, 0.0);
+        let shown_later = shown_secs(&new, SMOOTH_SECS, corr_later).unwrap();
+        assert!((shown_later - 11.4).abs() < 1e-9, "shown = {shown_later}");
+        // 中途应落在两者之间，而不是瞬间跳过去。
+        let mid = shown_secs(&new, 0.3, decay(corr, 0.3)).unwrap();
+        assert!(mid > 11.0 && mid < 11.4, "mid = {mid}");
+    }
+
+    #[test]
+    fn large_gap_and_track_change_snap() {
+        let old = smtc();
+        // 别处拖了进度：差 20 秒，硬跳。
+        let elsewhere = State {
+            position: Some(30.0),
+            ..smtc()
+        };
+        assert_eq!(correction(Some(10.0), &old, &elsewhere), 0.0);
+        // 换歌：artTag 变了，哪怕差值很小也硬跳。
+        let other_track = State {
+            position: Some(10.1),
+            art_tag: "xyz".into(),
+            ..smtc()
+        };
+        assert_eq!(correction(Some(10.0), &old, &other_track), 0.0);
+        // 暂停时不吸收 —— 外推停了，差值意味着真的跳了。
+        let paused = State {
+            position: Some(10.1),
+            playing: false,
+            ..smtc()
+        };
+        assert_eq!(correction(Some(10.0), &old, &paused), 0.0);
+        // 没有本地值（刚切到有进度条的界面）也不纠偏。
+        assert_eq!(correction(None, &old, &paused), 0.0);
     }
 }

@@ -117,6 +117,9 @@ const FLASH: Duration = Duration::from_millis(1800);
 const VOLUME_STEP: i32 = 5;
 
 const TIMER_TICK: usize = 1;
+/// 进度条专用节拍。500ms 一跳的话，一首 3 分钟的歌在宽窗口里每拍要走好几个像素，
+/// 看着是一格一格地蹦。这个节拍按「进度条每走一个物理像素重画一次」来定。
+const TIMER_PROGRESS: usize = 2;
 
 /// windows crate 把它放在 `Win32_UI_Controls` 里，为一个常量多开一个 feature 不值。
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -354,6 +357,8 @@ struct App {
     link: Link,
     /// 收到 `link` 的时刻，进度条据此外推。
     received: Instant,
+    /// 尚未衰减完的纠偏量（秒），见 `model::correction`。和 `received` 同一基准。
+    corr: f64,
     cover: Option<Arc<Cover>>,
 
     /// 乐观更新：点了播放/暂停后先显示这个，直到期限。
@@ -410,7 +415,10 @@ impl App {
             v.line2 = text.clone();
         }
         let progress = match &self.link {
-            Link::Ok(s) => model::progress(s, self.received.elapsed().as_secs_f64()),
+            Link::Ok(s) => {
+                let elapsed = self.received.elapsed().as_secs_f64();
+                model::progress(s, elapsed, model::decay(self.corr, elapsed))
+            }
             _ => None,
         };
         (v, progress)
@@ -420,6 +428,30 @@ impl App {
         match &self.link {
             Link::Ok(s) => Some(s),
             _ => None,
+        }
+    }
+
+    /// 按当前曲目和窗口宽度重定进度节拍：整条进度条走完的秒数除以物理像素数，
+    /// 就是走一个像素该等的毫秒数。夹在 33–500ms —— 太快白烧 CPU（每帧都要重铺
+    /// 整张渐变、重画封面），太慢又退回一格一格地蹦。不在播放就干脆停掉。
+    fn retune_progress(&self) {
+        let (w, _) = self.layout().size();
+        let ms = match self.state() {
+            Some(s) if s.playing && s.mode == model::Mode::Smtc => s
+                .duration
+                .filter(|d| *d > 0.0)
+                .map(|d| ((d * 1000.0 / f64::from(w.max(1))) as u32).clamp(33, 500)),
+            _ => None,
+        };
+        unsafe {
+            match ms {
+                Some(ms) => {
+                    SetTimer(Some(self.hwnd), TIMER_PROGRESS, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PROGRESS);
+                }
+            }
         }
     }
 
@@ -490,8 +522,24 @@ impl App {
         for e in events {
             match e {
                 Event::Link(l) => {
+                    // 新快照到来前先算出本地此刻显示的位置，新的 position 通常
+                    // 比它略小，直接覆盖就是每秒往回抽一下。同一首歌、播放中、
+                    // 差得不多时把差值记下来，由 view() 在 0.6 秒内衰减掉。
+                    let elapsed = self.received.elapsed().as_secs_f64();
+                    let shown = match &self.link {
+                        Link::Ok(old) => {
+                            model::shown_secs(old, elapsed, model::decay(self.corr, elapsed))
+                        }
+                        _ => None,
+                    };
+                    self.corr = match (&self.link, &l) {
+                        (Link::Ok(old), Link::Ok(new)) => model::correction(shown, old, new),
+                        _ => 0.0,
+                    };
                     self.link = l;
                     self.received = Instant::now();
+                    // 换歌会换时长，播放/暂停会决定要不要跑，两者都影响节拍。
+                    self.retune_progress();
                 }
                 Event::Cover(c) => {
                     self.cover = c;
@@ -724,6 +772,7 @@ pub fn run(config: Config, settings: Settings) -> Result<(), String> {
         inbox,
         link: Link::Connecting,
         received: Instant::now(),
+        corr: 0.0,
         cover: None,
         pending: None,
         flash: None,
@@ -1332,6 +1381,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         // 整个客户区每次都整张重画，擦背景只会带来闪烁。
         WM_ERASEBKGND => Some(LRESULT(1)),
+
+        WM_TIMER if wparam.0 == TIMER_PROGRESS => {
+            // 只重画，不做别的。节拍本身就是按「进度条每走一个像素」定的，
+            // 所以这里看到的就是一条连续往前走的线。
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            Some(LRESULT(0))
+        }
 
         WM_TIMER if wparam.0 == TIMER_TICK => {
             // 媒体键被占时的定时重试。
