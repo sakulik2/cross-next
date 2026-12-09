@@ -281,6 +281,55 @@ try {
   failed++;
 }
 
+// 轮询的小偏差要平滑吸收，不能让进度条每秒往回抽一下。
+//
+// 新快照几乎总比本地插值略小（网络延迟、两边时钟误差），直接覆盖就是一秒一回跳。
+// 本地已推到 101.0s，新值 100.8s：立刻退到 1:40 就是回跳。
+try {
+  const bar = globalThis.__nodes["seekBar"];
+  const elapsed = globalThis.__nodes["elapsed"];
+  render({ present: true, mode: "smtc", matched: true, playing: true,
+           title: "平滑", artTag: "sm", position: 100, duration: 200, canSeek: true });
+  globalThis.__advance(1000);
+  paint();
+  const before = bar.value;
+  render({ present: true, mode: "smtc", matched: true, playing: true,
+           title: "平滑", artTag: "sm", position: 100.8, duration: 200, canSeek: true });
+  let bad = 0;
+  if (bar.value < before || elapsed.textContent !== "1:41") {
+    console.log("  FAIL  小偏差回跳：" + before + " -> " + bar.value + "，elapsed = " + elapsed.textContent);
+    bad++;
+  }
+  // 纠偏衰减完后应回到服务端的时间线上：100.8 + 0.6 = 101.4s -> 507。
+  globalThis.__advance(600);
+  paint();
+  if (bar.value !== 507) {
+    console.log("  FAIL  纠偏没有收敛到服务端位置：value = " + bar.value + "，期望 507");
+    bad++;
+  }
+  if (!bad) console.log("  ok    小偏差平滑吸收、不回跳");
+  failed += bad;
+} catch (e) {
+  console.log("  FAIL  小偏差平滑吸收: " + e.constructor.name + ": " + e.message);
+  failed++;
+}
+
+// 大偏差（别处拖了进度）必须立刻跳过去，不能慢慢挪。
+try {
+  const bar = globalThis.__nodes["seekBar"];
+  render({ present: true, mode: "smtc", matched: true, playing: true,
+           title: "平滑", artTag: "sm", position: 150, duration: 200, canSeek: true });
+  if (bar.value !== 750) {
+    console.log("  FAIL  大偏差没有硬跳：value = " + bar.value + "，期望 750");
+    failed++;
+  } else {
+    console.log("  ok    大偏差立即跳转");
+  }
+} catch (e) {
+  console.log("  FAIL  大偏差立即跳转: " + e.constructor.name + ": " + e.message);
+  failed++;
+}
+
 // parseToken 要「怎么粘都行」。用户手边最容易复制到的是 config.json 里的那一行，
 // 要求他们手工剥引号纯属刁难。
 const TOK = "8ed969a4cdfe3111867ee8a0af981ef28e20acaa59a5cd821d9592b35d3a9264";

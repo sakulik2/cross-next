@@ -191,6 +191,31 @@
   }
   input[type=range]:disabled { opacity: .35; cursor: not-allowed; }
 
+  /* 进度条：已播部分实色、未播部分淡色。--p 由 JS 每帧写入，
+     进度本身是逐帧插值推进的，所以填充是一条连续往前走的线。
+     不给 --p 加 transition —— 它每帧都在变，过渡只会让它永远落后半拍。 */
+  #seekBar::-webkit-slider-runnable-track {
+    background: linear-gradient(to right,
+      var(--fg) 0 var(--p, 0%), var(--faint) var(--p, 0%) 100%);
+    transition: height .18s ease, margin .18s ease;
+  }
+  #seekBar::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--fg); }
+  #seekBar::-webkit-slider-thumb {
+    transform: scale(.0001);
+    transition: transform .18s cubic-bezier(.22,1,.36,1);
+  }
+  #seekBar::-moz-range-thumb {
+    transform: scale(.0001);
+    transition: transform .18s cubic-bezier(.22,1,.36,1);
+  }
+  /* 悬停/拖动时才露出手柄，平时只是一条细线，更安静 */
+  #seekBar:not(:disabled):hover::-webkit-slider-thumb,
+  #seekBar:not(:disabled):active::-webkit-slider-thumb { transform: scale(1); }
+  #seekBar:not(:disabled):hover::-moz-range-thumb,
+  #seekBar:not(:disabled):active::-moz-range-thumb { transform: scale(1); }
+  #seekBar:not(:disabled):active::-webkit-slider-thumb { transform: scale(1.25); }
+  #seekBar:not(:disabled):active::-moz-range-thumb { transform: scale(1.25); }
+
   /* token 补填面板。只在服务端回 401 时出现。 */
   .auth { display: none; width: 100%; gap: 10px; flex-direction: column; }
   .auth:not([hidden]) { display: flex; }
@@ -227,6 +252,9 @@
   /* 无障碍：尊重系统的减少动态偏好 */
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; }
+    /* * 匹配不到伪元素，进度条手柄/轨道的过渡得单独关 */
+    #seekBar::-webkit-slider-thumb, #seekBar::-moz-range-thumb,
+    #seekBar::-webkit-slider-runnable-track { transition: none !important; }
   }
 </style>
 </head>
@@ -452,7 +480,18 @@ function renderSeek(s) {
   els.seek.hidden = !has;
   if (!has) { track = null; return; }
 
-  track = { position: s.position, duration: s.duration, playing: !!s.playing, at: performance.now() };
+  // 平滑纠偏：同一首歌、播放中、本地插值和新快照只差一点时，不直接跳过去，
+  // 而是把差值记成 corr，在 SMOOTH_MS 内线性衰减到 0。
+  // 差值来自网络延迟和两边时钟的细微误差，几乎总是让新值略小于本地值，
+  // 直接覆盖就是进度条每秒往回抽一下。差得多（换歌、别处拖了进度）照旧硬跳。
+  const now = performance.now();
+  const shown = currentPos(now);
+  const same = track && track.tag === s.artTag && Math.abs(track.duration - s.duration) < 0.5;
+  const gap = shown === null ? Infinity : shown - s.position;
+  const corr = same && s.playing && Math.abs(gap) < 1.5 ? gap : 0;
+
+  track = { position: s.position, duration: s.duration, playing: !!s.playing, at: now,
+            tag: s.artTag, corr, corrAt: now };
   // 按 canSeek 禁用滑杆。这一条**和播放键的做法相反**，是有实测依据的特例：
   // IsPlaybackPositionEnabled 在定位上是诚实的，报 false 就真的不支持 —— 而
   // TryChangePlaybackPositionAsync 反倒会谎报 accepted=true 且位置分毫不动。
@@ -467,14 +506,33 @@ function renderSeek(s) {
 
 // 每帧按本地时钟把进度往前推。只有播放中才推进；拖动时完全不动，
 // 免得和用户的手指打架。
+const SMOOTH_MS = 600;
+
+// 某一时刻应显示的位置（含尚未衰减完的纠偏量）。无时间轴时为 null。
+function currentPos(now) {
+  if (!track) return null;
+  const drift = track.playing ? (now - track.at) / 1000 : 0;
+  const k = Math.max(0, 1 - (now - (track.corrAt || 0)) / SMOOTH_MS);
+  const pos = track.position + drift + (track.corr || 0) * k;
+  return Math.max(0, Math.min(pos, track.duration));
+}
+
+// 已播部分的填充比例，写进 CSS 变量 --p。
+function setFill(frac) {
+  const st = els.seekBar.style;
+  if (st && st.setProperty) st.setProperty("--p", (frac * 100).toFixed(3) + "%");
+}
+
 function paint() {
   if (!track || seekDragging) return;
 
-  const drift = track.playing ? (performance.now() - track.at) / 1000 : 0;
-  const pos = Math.min(track.position + drift, track.duration);
-
-  els.seekBar.value = Math.round((pos / track.duration) * 1000);
-  els.elapsed.textContent = fmtTime(pos);
+  const pos = currentPos(performance.now());
+  const frac = pos / track.duration;
+  // value 只有 1000 级，填充用连续的 frac，所以长歌也不会一格一格地走。
+  els.seekBar.value = Math.round(frac * 1000);
+  setFill(frac);
+  const text = fmtTime(pos);
+  if (els.elapsed.textContent !== text) els.elapsed.textContent = text;
 }
 
 function tick() {
@@ -700,13 +758,15 @@ els.seekBar.addEventListener("input", () => {
   if (!track) return;
   // 拖动时实时更新时间文字，让用户看到目标位置。
   els.elapsed.textContent = fmtTime((els.seekBar.value / 1000) * track.duration);
+  setFill(els.seekBar.value / 1000);
 });
 
 els.seekBar.addEventListener("change", async () => {
   if (!track) { seekDragging = false; return; }
   const position = (els.seekBar.value / 1000) * track.duration;
   // 乐观更新：立刻以新位置为基准，不等服务端确认。
-  track = { ...track, position, at: performance.now() };
+  // 用户主动定位是硬跳，清掉残留的纠偏量。
+  track = { ...track, position, at: performance.now(), corr: 0 };
   seekDragging = false;
 
   try {
