@@ -6,10 +6,11 @@
 //! 每个连接一个线程。并发量是"家里两三台设备"这个量级，线程池都算过度设计。
 
 use crate::media::{Command, Remote, Reply, Snapshot};
+use crate::{client, media};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// 内嵌前端。单文件，改完重新编译即可，不必操心运行时的相对路径。
@@ -44,10 +45,38 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// 等于整个进程被弄没。这个量级远超"家里两三台设备"的正常用量，正常使用碰不到。
 const MAX_CONNECTIONS: usize = 64;
 
+/// 生成 32 字节的随机 token，十六进制表示。
+///
+/// 熵源用 Windows 的 `ProcessPrng`（对应 RtlGenRandom 的现代替代），
+/// 它是系统 CSPRNG，不必自己攒时间戳之类的弱种子。
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    // 文档保证 ProcessPrng 恒返回 TRUE。但这是整个鉴权的唯一熵源 ——
+    // 万一那个保证不成立，静默的后果是 token 变成 64 个 0 且毫无征兆，
+    // 所以宁可在这里直接崩掉。检查的代价为零。
+    let ok = unsafe { windows::Win32::Security::Cryptography::ProcessPrng(&mut bytes) };
+    assert!(ok.as_bool(), "ProcessPrng 失败，无法生成安全的 token");
+    assert!(bytes.iter().any(|&b| b != 0), "熵源返回全零，拒绝使用");
+
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 由窗口线程写入。None 表示本机，Some 是小组件当前实际使用的远端配置。
+pub type DesktopTarget = Arc<Mutex<Option<client::Config>>>;
+
+#[derive(Clone)]
+pub enum Backend {
+    Server(Remote),
+    Desktop {
+        target: DesktopTarget,
+        switch: Arc<dyn Fn(bool) -> Result<(), &'static str> + Send + Sync>,
+    },
+}
+
 pub struct Server {
     pub listener: TcpListener,
     pub token: String,
-    pub media: Remote,
+    pub backend: Backend,
 }
 
 /// 在处理中的连接计数。析构即归还，所以线程怎么退出都不会漏计。
@@ -75,7 +104,7 @@ impl Server {
             let guard = ConnGuard(Arc::clone(&active));
 
             let token = self.token.clone();
-            let media = self.media.clone();
+            let backend = self.backend.clone();
 
             // 用 Builder::spawn 而不是 thread::spawn：后者在系统建不出线程时是
             // **panic**，而 release 配的是 panic = "abort" —— 等于让对端能靠灌连接
@@ -90,7 +119,7 @@ impl Server {
                     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
                     // 单个连接出错不该影响整个服务，所以忽略错误。
-                    handle(stream, &token, &media);
+                    handle(stream, &token, &backend);
                 });
         }
     }
@@ -110,7 +139,7 @@ struct Request {
     close: bool,
 }
 
-fn handle(stream: TcpStream, token: &str, media: &Remote) {
+fn handle(stream: TcpStream, token: &str, backend: &Backend) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -141,7 +170,7 @@ fn handle(stream: TcpStream, token: &str, media: &Remote) {
             _ => return,
         };
 
-        let resp = route(&req, token, media, bound);
+        let resp = route(&req, token, backend, bound);
         if write_response(&mut writer, &resp, req.close).is_err() {
             return;
         }
@@ -283,9 +312,17 @@ impl Response {
     fn text(status: &'static str, msg: &str) -> Self {
         Self::new(status, "text/plain; charset=utf-8", msg.as_bytes().to_vec())
     }
+
+    fn thumbnail(tag: String, bytes: Vec<u8>) -> Self {
+        // SMTC 可能返回 JPEG 或 PNG。浏览器按内容解码，write_response 统一加 nosniff。
+        let mut r = Self::new("200 OK", "image/jpeg", bytes);
+        r.extra.push(format!("ETag: {tag}"));
+        r.extra.push("Cache-Control: no-store".into());
+        r
+    }
 }
 
-fn route(req: &Request, token: &str, media: &Remote, bound: Option<Ipv4Addr>) -> Response {
+fn route(req: &Request, token: &str, backend: &Backend, bound: Option<Ipv4Addr>) -> Response {
     // DNS rebinding 的纵深防御。token 本来就挡住了这条路（重绑之后攻击者的脚本
     // 拿不到 localStorage 里的 token，API 全是 401），但校验 Host 只要一个 if，
     // 而且能在 401 之前就把请求挡掉。
@@ -296,14 +333,68 @@ fn route(req: &Request, token: &str, media: &Remote, bound: Option<Ipv4Addr>) ->
     // 首页不校验 token：前端要先加载出来，才能从 URL 里取 token 存进 localStorage。
     // 它是纯静态资源，不含任何状态或控制能力。
     if req.path == "/" && req.method == "GET" {
-        return Response::new("200 OK", "text/html; charset=utf-8", INDEX_HTML.into());
+        let page = match backend {
+            Backend::Server(_) => INDEX_HTML.to_string(),
+            Backend::Desktop { .. } => INDEX_HTML.replacen("<body>", "<body data-desktop>", 1),
+        };
+        return Response::new("200 OK", "text/html; charset=utf-8", page.into_bytes());
     }
 
     if !authorized(req, token) {
         return Response::text("401 Unauthorized", "需要 token");
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let (media, path) = match backend {
+        Backend::Server(media) => (media, req.path.as_str()),
+        Backend::Desktop { target, switch } => {
+            if req.path == "/api/source" {
+                match req.method.as_str() {
+                    "GET" => {}
+                    "POST" => {
+                        let local = match json_str(&req.body, "source").as_deref() {
+                            Some("local") => true,
+                            Some("remote") => false,
+                            _ => return Response::text("400 Bad Request", "未知来源"),
+                        };
+                        // 等窗口确认后再回复，等待期间不能持有目标锁。
+                        if let Err(e) = switch(local) {
+                            return Response::text("503 Service Unavailable", e);
+                        }
+                    }
+                    _ => return Response::text("405 Method Not Allowed", "无此操作"),
+                }
+                let source = if target.lock().unwrap().is_none() {
+                    "local"
+                } else {
+                    "remote"
+                };
+                let mut r = Response::json(format!(r#"{{"source":"{source}"}}"#));
+                r.extra.push("Cache-Control: no-store".into());
+                return r;
+            }
+            let (local, path) = if let Some(path) = req.path.strip_prefix("/local") {
+                (true, path)
+            } else if let Some(path) = req.path.strip_prefix("/remote") {
+                (false, path)
+            } else {
+                return Response::text("404 Not Found", "未指定来源");
+            };
+            if !player_route(&req.method, path) {
+                return Response::text("404 Not Found", "无此路径");
+            }
+            // 来源刚切换时，旧标签页的操作不能继续下发，也不能自动重放给新播放器。
+            let remote = target.lock().unwrap().clone();
+            if local != remote.is_none() {
+                return Response::text("409 Conflict", "播放来源已切换");
+            }
+            if let Some(cfg) = remote {
+                return forward(req, path, &cfg);
+            }
+            (media::desktop(), path)
+        }
+    };
+
+    match (req.method.as_str(), path) {
         ("GET", "/api/state") => match media.call(Command::Snapshot) {
             Ok(Reply::Snapshot(s)) => Response::json(state_json(&s)),
             Ok(Reply::Error(e)) => Response::json(error_json(&e)),
@@ -338,20 +429,7 @@ fn route(req: &Request, token: &str, media: &Remote, bound: Option<Ipv4Addr>) ->
         }
 
         ("GET", "/api/thumbnail") => match media.call(Command::Thumbnail) {
-            Ok(Reply::Thumbnail(Some((tag, bytes)))) => {
-                // SMTC 缩略图实测是 JPEG/PNG，两者都由浏览器按实际内容解码，
-                // 所以统一标 image/jpeg 不影响显示。
-                //
-                // 注意这些字节来自媒体文件里内嵌的封面，属于外部内容。正因为浏览器
-                // 会做内容嗅探，才**必须**带上 nosniff（在 write_response 里统一加），
-                // 否则一段构造过的"封面"可能被嗅探成 HTML 执行掉。
-                let mut r = Response::new("200 OK", "image/jpeg", bytes);
-                // ETag 是图片内容的哈希，前端靠它判断图是否真的换了。
-                r.extra.push(format!("ETag: {tag}"));
-                // 不让浏览器缓存：判重交给 ETag，否则换歌时可能吃到旧图。
-                r.extra.push("Cache-Control: no-store".into());
-                r
-            }
+            Ok(Reply::Thumbnail(Some((tag, bytes)))) => Response::thumbnail(tag, bytes),
             _ => Response::text("404 Not Found", "无封面"),
         },
 
@@ -362,6 +440,54 @@ fn route(req: &Request, token: &str, media: &Remote, bound: Option<Ipv4Addr>) ->
         },
 
         _ => Response::text("404 Not Found", "无此路径"),
+    }
+}
+
+/// 桌面端只对本机开放。端口冲突时让系统分配，不能影响小组件正常使用。
+pub fn start_desktop(
+    target: DesktopTarget,
+    switch: impl Fn(bool) -> Result<(), &'static str> + Send + Sync + 'static,
+) -> std::io::Result<String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 18770))
+        .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+    let token = new_token();
+    let url = format!("http://{}/#t={token}", listener.local_addr()?);
+    let server = Server {
+        listener,
+        token,
+        backend: Backend::Desktop {
+            target,
+            switch: Arc::new(switch),
+        },
+    };
+    std::thread::Builder::new()
+        .name("desktop-http".into())
+        .spawn(move || server.serve())?;
+    Ok(url)
+}
+
+fn player_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/state" | "/api/thumbnail") | ("POST", "/api/cmd" | "/api/volume")
+    )
+}
+
+/// 转发目标只取自桌面配置。浏览器只拿到本次启动的本地凭据。
+fn forward(req: &Request, path: &str, cfg: &client::Config) -> Response {
+    let body = match std::str::from_utf8(&req.body) {
+        Ok(text) => (req.method == "POST").then_some(text),
+        Err(_) => return Response::text("400 Bad Request", "请求体编码错误"),
+    };
+    match client::fetch(cfg, &req.method, path, body) {
+        Ok((200, bytes)) if path == "/api/thumbnail" => {
+            Response::thumbnail(media::fnv(&bytes), bytes)
+        }
+        Ok((200, bytes)) => Response::new("200 OK", "application/json; charset=utf-8", bytes),
+        Ok((401, _)) => Response::text("403 Forbidden", "请检查桌面端 config.json 中的远端 token"),
+        Ok((404, _)) => Response::text("404 Not Found", "无此资源"),
+        Ok((400, _)) => Response::text("400 Bad Request", "远端拒绝了请求"),
+        _ => Response::text("502 Bad Gateway", "无法连接远端，请检查远端服务和网络"),
     }
 }
 
@@ -571,4 +697,197 @@ fn json_bool(body: &[u8], key: &str) -> Option<bool> {
 /// 绑定监听口。
 pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::bind(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop_client(target: DesktopTarget, remote: Option<client::Config>) -> client::Config {
+        let url = start_desktop(target.clone(), move |local| {
+            *target.lock().unwrap() = if local {
+                None
+            } else {
+                Some(remote.clone().ok_or("未配置远端")?)
+            };
+            Ok(())
+        })
+        .unwrap();
+        let (port, token) = url
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .split_once("/#t=")
+            .unwrap();
+        client::Config {
+            host: "127.0.0.1".into(),
+            port: port.parse().unwrap(),
+            token: token.into(),
+        }
+    }
+
+    #[test]
+    fn desktop_page_and_routes() {
+        let mut cfg = desktop_client(Arc::default(), None);
+        let second = desktop_client(Arc::default(), None);
+        assert_ne!(cfg.port, second.port);
+        assert!(cfg.token != second.token);
+        let page = client::get(&cfg, "/").unwrap();
+        assert!(page.contains("<body data-desktop>"));
+        assert!(!INDEX_HTML.contains("<body data-desktop>"));
+        assert!(!page.contains(&cfg.token));
+        for path in [
+            "/api/state",
+            "/local/api/sessions",
+            "/remote/api/sessions",
+            "/remote/api/cmd",
+            "/other/api/state",
+        ] {
+            assert_eq!(client::fetch(&cfg, "GET", path, None).unwrap().0, 404);
+        }
+        for (source, status) in [("remote", 503), ("other", 400)] {
+            let body = format!(r#"{{"source":"{source}"}}"#);
+            assert_eq!(
+                client::fetch(&cfg, "POST", "/api/source", Some(&body))
+                    .unwrap()
+                    .0,
+                status
+            );
+            assert_eq!(
+                client::get(&cfg, "/api/source").unwrap(),
+                r#"{"source":"local"}"#
+            );
+        }
+        cfg.token = second.token;
+        for path in ["/api/source", "/local/api/state", "/remote/api/state"] {
+            assert_eq!(client::fetch(&cfg, "GET", path, None).unwrap().0, 401);
+        }
+        assert_eq!(
+            client::fetch(&cfg, "POST", "/api/source", Some(r#"{"source":"remote"}"#))
+                .unwrap()
+                .0,
+            401
+        );
+    }
+
+    #[test]
+    fn desktop_forwards_player_requests_with_remote_config() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = DesktopTarget::default();
+        let cfg = desktop_client(
+            target.clone(),
+            Some(client::Config {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                token: "upstream".into(),
+            }),
+        );
+        let remote_source = r#"{"source":"remote"}"#;
+        assert_eq!(
+            client::post(&cfg, "/api/source", remote_source).unwrap(),
+            remote_source
+        );
+        assert!(target.lock().unwrap().is_some());
+        assert_eq!(client::get(&cfg, "/api/source").unwrap(), remote_source);
+        assert_eq!(
+            client::fetch(&cfg, "GET", "/local/api/state", None)
+                .unwrap()
+                .0,
+            409
+        );
+        let remote = std::thread::spawn(move || {
+            for (method, path, body, response) in [
+                (
+                    "GET",
+                    "/api/state",
+                    "",
+                    Response::json(r#"{"present":true}"#.into()),
+                ),
+                (
+                    "POST",
+                    "/api/cmd",
+                    r#"{"action":"next"}"#,
+                    Response::json("{}".into()),
+                ),
+                (
+                    "POST",
+                    "/api/volume",
+                    r#"{"level":0.4}"#,
+                    Response::json("{}".into()),
+                ),
+                (
+                    "GET",
+                    "/api/thumbnail",
+                    "",
+                    Response::thumbnail("abc".into(), vec![0xff, 0, 42]),
+                ),
+                (
+                    "GET",
+                    "/api/state",
+                    "",
+                    Response::text("401 Unauthorized", ""),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut BufReader::new(stream.try_clone().unwrap()))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.method, method);
+                assert_eq!(req.path, path);
+                assert_eq!(req.body, body.as_bytes());
+                assert_eq!(req.auth.as_deref(), Some("Bearer upstream"));
+                write_response(&mut stream, &response, true).unwrap();
+            }
+        });
+        assert_eq!(
+            client::get(&cfg, "/remote/api/state").unwrap(),
+            r#"{"present":true}"#
+        );
+        client::post(&cfg, "/remote/api/cmd", r#"{"action":"next"}"#).unwrap();
+        client::post(&cfg, "/remote/api/volume", r#"{"level":0.4}"#).unwrap();
+        assert_eq!(
+            client::fetch(&cfg, "GET", "/remote/api/thumbnail", None).unwrap(),
+            (200, vec![0xff, 0, 42])
+        );
+        assert_eq!(
+            client::fetch(&cfg, "GET", "/remote/api/state", None)
+                .unwrap()
+                .0,
+            403
+        );
+        remote.join().unwrap();
+        // 模拟右键切回本地，旧网页不能再对远端下发命令。
+        *target.lock().unwrap() = None;
+        assert_eq!(
+            client::get(&cfg, "/api/source").unwrap(),
+            r#"{"source":"local"}"#
+        );
+        assert_eq!(
+            client::fetch(
+                &cfg,
+                "POST",
+                "/remote/api/cmd",
+                Some(r#"{"action":"next"}"#)
+            )
+            .unwrap()
+            .0,
+            409
+        );
+    }
+
+    #[test]
+    #[ignore = "需要本机 QQ音乐 注册 SMTC 并提供封面"]
+    fn desktop_reads_live_qqmusic() {
+        let cfg = desktop_client(Arc::default(), None);
+        let state = client::get(&cfg, "/local/api/state").unwrap();
+        assert!(state.contains(r#""matched":true"#));
+        assert!(
+            json_str(state.as_bytes(), "aumid")
+                .unwrap()
+                .to_lowercase()
+                .contains("qqmusic")
+        );
+        let (status, cover) = client::fetch(&cfg, "GET", "/local/api/thumbnail", None).unwrap();
+        assert_eq!(status, 200);
+        assert!(!cover.is_empty());
+    }
 }

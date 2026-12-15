@@ -148,7 +148,7 @@ fn main() {
             http::Server {
                 listener,
                 token: config.token,
-                media: remote,
+                backend: http::Backend::Server(remote),
             }
             .serve();
         })
@@ -175,7 +175,7 @@ fn load_or_create(path: &PathBuf) -> std::io::Result<(Config, bool)> {
         let existing = field(&text, "token").unwrap_or_default();
         // token 缺失或被清空时补一个，而不是裸奔。
         let fresh = existing.is_empty();
-        let token = if fresh { new_token() } else { existing };
+        let token = if fresh { http::new_token() } else { existing };
 
         let config = Config {
             target: field(&text, "target").unwrap_or_else(|| DEFAULT_TARGET.into()),
@@ -198,7 +198,7 @@ fn load_or_create(path: &PathBuf) -> std::io::Result<(Config, bool)> {
         target: DEFAULT_TARGET.into(),
         port: DEFAULT_PORT,
         bind: String::new(),
-        token: new_token(),
+        token: http::new_token(),
     };
     write_config(path, &config)?;
     println!("已生成配置：{}", path.display());
@@ -213,22 +213,6 @@ fn write_config(path: &PathBuf, c: &Config) -> std::io::Result<()> {
         c.target, c.port, c.bind, c.token
     );
     std::fs::write(path, text)
-}
-
-/// 生成 32 字节的随机 token，十六进制表示。
-///
-/// 熵源用 Windows 的 `ProcessPrng`（对应 RtlGenRandom 的现代替代），
-/// 它是系统 CSPRNG，不必自己攒时间戳之类的弱种子。
-fn new_token() -> String {
-    let mut bytes = [0u8; 32];
-    // 文档保证 ProcessPrng 恒返回 TRUE。但这是整个鉴权的唯一熵源 ——
-    // 万一那个保证不成立，静默的后果是 token 变成 64 个 0 且毫无征兆，
-    // 所以宁可在这里直接崩掉。检查的代价为零。
-    let ok = unsafe { windows::Win32::Security::Cryptography::ProcessPrng(&mut bytes) };
-    assert!(ok.as_bool(), "ProcessPrng 失败，无法生成安全的 token");
-    assert!(bytes.iter().any(|&b| b != 0), "熵源返回全零，拒绝使用");
-
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// 决定监听地址。

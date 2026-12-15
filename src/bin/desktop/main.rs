@@ -1,7 +1,6 @@
 //! `desktop.exe` —— 桌面小组件 + 任务栏缩略图按钮 + 全局组合键。
 //!
-//! 它只是又一个界面，和网页平级：通过同一套 HTTP API 遥控服务端，服务端不为它
-//! 做任何特殊处理。连接配置与服务端、`remote.exe`/`listen.exe` 共用 `config.json`。
+//! 右键切换本机 QQ音乐 和远端服务。远端与网页用同一套 HTTP API。
 //!
 //! 三种操作途径，对应打游戏时的三种情形：
 //!
@@ -25,7 +24,7 @@ mod taskbar;
 mod window;
 mod worker;
 
-use cross_next::{client, ui};
+use cross_next::ui;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
 const TITLE: &str = "cross-next desktop";
@@ -55,21 +54,12 @@ fn main() {
         return;
     }
 
-    // 配置在启动时就校验，连不上服务端倒不要紧（界面会显示并自动重连），
-    // 但没有 config.json 就不知道连谁。
-    let config = match client::load_config() {
-        Ok(c) => c,
-        Err(e) => {
-            ui::fail(TITLE, &e);
-            return;
-        }
-    };
     let settings = settings::load();
 
     // 任务栏按钮（ITaskbarList3）要 COM，且必须在 UI 线程的 STA 里。
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok();
 
-    if let Err(e) = window::run(config, settings) {
+    if let Err(e) = window::run(settings) {
         ui::fail(TITLE, &e);
     }
 }

@@ -6,16 +6,9 @@
 
 use cross_next::jsonlite;
 
-/// 服务端的控制通路，见 README「两种控制通路」。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Mode {
-    Smtc,
-    MediaKey,
-    #[default]
-    None,
-}
+pub use cross_next::media::Mode;
 
-/// 从 `/api/state` 里取出的、界面用得到的字段。
+/// 本机快照和远端 `/api/state` 共用的显示字段。
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct State {
     pub present: bool,
@@ -32,6 +25,24 @@ pub struct State {
     /// 0.0-1.0；`None` 表示 QQ音乐 当前没有音频会话，不是 0。
     pub volume: Option<f64>,
     pub muted: Option<bool>,
+}
+
+impl From<cross_next::media::Snapshot> for State {
+    fn from(s: cross_next::media::Snapshot) -> Self {
+        Self {
+            present: s.present,
+            mode: s.mode,
+            playing: s.playing,
+            title: s.title,
+            artist: s.artist,
+            album: s.album,
+            art_tag: s.art_tag,
+            position: s.position,
+            duration: s.duration,
+            volume: s.volume.map(f64::from),
+            muted: s.muted,
+        }
+    }
 }
 
 /// 解析 `/api/state` 的响应体。服务端出错时返回的是 `{"error": ...}`，
@@ -94,8 +105,7 @@ pub struct View {
     pub line1: String,
     pub line2: String,
     pub glyph: Glyph,
-    /// 三个按钮是否可点。只看连接状态 —— 服务端在没有 SMTC 会话时会自己降级到
-    /// 媒体键，所以「QQ音乐 没在放」时按钮照样该能按，按下去就是把它叫醒。
+    /// 三个按钮是否可点。只有远端允许在找不到目标时回退到全局媒体键。
     pub enabled: bool,
     /// 窗口标题，也是任务栏缩略图上方那行字和 Alt-Tab 里的名字。
     pub caption: String,
@@ -104,8 +114,8 @@ pub struct View {
     pub art: bool,
 }
 
-/// 由连接状况推导界面。`addr` 只用于连不上时告诉人连的是哪里。
-pub fn view(link: &Link, addr: &str) -> View {
+/// 没有远端地址时直接控制本机。
+pub fn view(link: &Link, addr: Option<&str>) -> View {
     let idle = |line1: &str, line2: &str, enabled| View {
         line1: line1.into(),
         line2: line2.into(),
@@ -115,10 +125,13 @@ pub fn view(link: &Link, addr: &str) -> View {
         art: false,
     };
 
+    let local = addr.is_none();
+    let addr = addr.unwrap_or("本机 QQ音乐");
     let s = match link {
         Link::Connecting => return idle("正在连接…", addr, false),
         Link::Unreachable => return idle("连不上服务端", addr, false),
         Link::Unauthorized => return idle("token 无效", "检查 config.json 里的 token", false),
+        Link::Failed(e) if local => return idle("无法读取本机 QQ音乐", first_line(e), false),
         Link::Failed(e) => return idle("服务端出错", first_line(e), false),
         Link::Ok(s) => s,
     };
@@ -126,12 +139,18 @@ pub fn view(link: &Link, addr: &str) -> View {
     let glyph = if s.playing { Glyph::Pause } else { Glyph::Play };
 
     if !s.present {
+        if local {
+            return idle("未检测到本机 QQ音乐", "打开 QQ音乐 并播放任意歌曲", false);
+        }
         return idle("QQ音乐 未在播放", "打开 QQ音乐 并播放任意歌曲", true);
     }
 
     // mediakey：QQ音乐 没注册 SMTC，读不到任何元数据。按键仍然有效，所以不该
     // 显示成"未连接"，而是说明能力边界。播放状态来自 Core Audio 是否在出声。
     if s.mode == Mode::MediaKey {
+        if local {
+            return idle("本机 QQ音乐", "没有媒体会话，仅可调音量", false);
+        }
         return View {
             glyph,
             ..idle("QQ音乐 正在播放", "此版本不提供曲目信息", true)
@@ -222,7 +241,7 @@ fn first_line(s: &str) -> &str {
 mod tests {
     use super::*;
 
-    const ADDR: &str = "192.168.1.5:8770";
+    const ADDR: Option<&str> = Some("192.168.1.5:8770");
 
     fn smtc() -> State {
         parse_state(
@@ -339,6 +358,49 @@ mod tests {
     }
 
     #[test]
+    fn local_snapshot_matches_remote_display() {
+        let s = cross_next::media::Snapshot {
+            present: true,
+            mode: Mode::Smtc,
+            playing: true,
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            album: "叶惠美".into(),
+            art_tag: "abc".into(),
+            position: Some(10.0),
+            duration: Some(200.0),
+            volume: Some(0.5),
+            muted: Some(false),
+            ..Default::default()
+        };
+        let local = State::from(s);
+        assert_eq!(local, smtc());
+        assert_eq!(view(&Link::Ok(local), None), view(&Link::Ok(smtc()), ADDR));
+    }
+
+    #[test]
+    fn local_never_offers_global_transport() {
+        let missing = view(&Link::Ok(State::default()), None);
+        assert!(!missing.enabled && !missing.art);
+        let audio = view(
+            &Link::Ok(State {
+                present: true,
+                mode: Mode::MediaKey,
+                volume: Some(0.5),
+                ..Default::default()
+            }),
+            None,
+        );
+        assert!(!audio.enabled && !audio.art);
+        assert!(audio.line2.contains("音量"));
+        assert!(
+            view(&Link::Failed("SMTC".into()), None)
+                .line1
+                .contains("本机")
+        );
+    }
+
+    #[test]
     fn link_failures_disable_buttons() {
         for (link, line1) in [
             (Link::Connecting, "正在连接…"),
@@ -350,7 +412,7 @@ mod tests {
             assert_eq!(v.line1, line1);
             assert!(!v.enabled && !v.art, "{line1}");
         }
-        assert_eq!(view(&Link::Unreachable, ADDR).line2, ADDR);
+        assert_eq!(view(&Link::Unreachable, ADDR).line2, ADDR.unwrap());
         assert_eq!(view(&Link::Failed("a\nb".into()), ADDR).line2, "a");
     }
 

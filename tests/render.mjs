@@ -8,6 +8,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import assert from "node:assert/strict";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -23,8 +24,10 @@ const el = () => ({
   disabled: false,
   onclick: null,
   classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-  setAttribute() {},
-  getAttribute: () => null,
+  attrs: new Map(),
+  setAttribute(key, value) { this.attrs.set(key, String(value)); },
+  getAttribute(key) { return this.attrs.get(key) ?? null; },
+  hasAttribute(key) { return this.attrs.has(key); },
   style: { setProperty() {} },
   _on: {},
   addEventListener(type, fn) {
@@ -54,15 +57,16 @@ globalThis.document = {
     }),
   }),
 };
-globalThis.localStorage = { getItem: () => "tok", setItem() {} };
+const storage = () => {
+  const data = new Map();
+  return { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
+};
+globalThis.localStorage = storage();
+globalThis.sessionStorage = storage();
+localStorage.setItem("cross-next-token", "tok");
 globalThis.location = { href: "http://x.test/", pathname: "/", hash: "" };
 globalThis.history = { replaceState() {} };
-globalThis.URL = class {
-  constructor() {
-    this.searchParams = { get: () => null, delete() {} };
-    this.pathname = "/";
-    this.hash = "";
-  }
+globalThis.URL = class extends URL {
   static createObjectURL() {
     globalThis.__blobsCreated++;
     return "blob:" + globalThis.__blobsCreated;
@@ -100,7 +104,8 @@ globalThis.addEventListener = (type, fn) => {
 globalThis.__fireWindow = (type, ev = {}) => {
   (winOn[type] || []).forEach((fn) => fn(ev));
 };
-globalThis.setInterval = () => 0;
+const intervals = new Map();
+globalThis.setInterval = (fn, ms) => intervals.set(ms, fn);
 // 进度条插值要用。now 可推进，这样才能验证播放中的外推。
 let fakeNow = 1000;
 globalThis.performance = { now: () => fakeNow };
@@ -111,8 +116,13 @@ globalThis.__timers = [];
 const realSetTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (fn, ms) => {
   // 0ms 的留给 Image.onload 之类的真异步，其余记下来由测试显式跑。
-  if (ms) { globalThis.__timers.push(fn); return 0; }
+  if (ms) { globalThis.__timers.push(fn); return fn; }
   return realSetTimeout(fn, ms);
+};
+const realClearTimeout = globalThis.clearTimeout;
+globalThis.clearTimeout = (id) => {
+  if (typeof id === "function") globalThis.__timers = globalThis.__timers.filter(fn => fn !== id);
+  else realClearTimeout(id);
 };
 globalThis.__runTimers = () => {
   const ts = globalThis.__timers;
@@ -132,7 +142,7 @@ if (!match) {
 // 去掉启动时的轮询，否则测试一加载就开始打接口。
 // `\r?` 同样是为了兼容 autocrlf 检出的 CRLF。
 const page = match[1]
-  .replace(/^poll\(\);\r?$/m, "")
+  .replace(/^  poll\(\);\r?$/m, "")
   .replace(/^setInterval\(poll, 1000\);\r?$/m, "");
 
 // ---- 用例 ----
@@ -444,6 +454,154 @@ if (blobProblem) {
 } else {
   console.log("  ok    封面换图释放旧 blob URL");
 }
+
+// 用完整启动脚本检查两种页面。新标签页使用单独的 DOM，保留存储以模拟刷新。
+function openPage(href, desktop) {
+  intervals.clear();
+  for (const key of Object.keys(nodes)) delete nodes[key];
+  for (const key of Object.keys(winOn)) delete winOn[key];
+  globalThis.__timers = [];
+  document.body = el();
+  if (desktop) document.body.setAttribute("data-desktop", "");
+  document.getElementById("auth").hidden = true;
+  location.href = href;
+  history.replaceState = (_, __, path) => { location.href = new URL(path, href).href; };
+  return eval(match[1] + "\n({ els, poll, loadArt })");
+}
+
+const settle = () => new Promise(resolve => realSetTimeout(resolve, 0));
+const requests = [];
+const state = { present: true, matched: true, mode: "smtc", title: "本机曲目",
+  position: 12, duration: 90, canSeek: true, volume: 0.3 };
+let reply = () => ({ ok: true, json: async () => state });
+let widgetSource = "remote";
+let sourceReply = (opts) => {
+  if (opts.method === "POST") widgetSource = JSON.parse(opts.body).source;
+  const source = widgetSource;
+  return { ok: true, json: async () => ({ source }) };
+};
+globalThis.fetch = async (path, opts) => {
+  requests.push({ path, ...opts });
+  if (path === "/api/source") return sourceReply(opts);
+  return reply(path);
+};
+
+const direct = openPage("http://x.test/?t=direct", false);
+await settle();
+assert.equal(requests.at(-1).path, "/api/state");
+assert.equal(requests.at(-1).headers.Authorization, "Bearer direct");
+assert.equal(direct.els.local.onclick, null);
+reply = () => ({ status: 401, ok: false });
+await direct.poll();
+assert.equal(direct.els.auth.hidden, false);
+console.log("  ok    独立网页沿用原接口和 token 补填");
+
+let finishOld;
+reply = () => new Promise(resolve => { finishOld = resolve; });
+const pageUrl = "http://127.0.0.1:18770/";
+const { els, poll, loadArt } = openPage(pageUrl + "#t=widget", true);
+assert.equal(location.href, pageUrl);
+assert.equal(requests.at(-1).path, "/api/source");
+assert.equal(requests.at(-1).headers.Authorization, "Bearer widget");
+await settle();
+const old = requests.at(-1);
+assert.equal(old.path, "/remote/api/state");
+assert.equal(old.headers.Authorization, "Bearer widget");
+assert.equal(localStorage.getItem("cross-next-token"), "direct");
+assert.equal(els.remote.getAttribute("aria-pressed"), "true");
+reply = () => ({ ok: true, json: async () => state });
+await els.local.onclick();
+assert.equal(widgetSource, "local");
+assert.equal(requests.at(-2).path, "/api/source");
+assert.equal(requests.at(-2).method, "POST");
+assert.equal(requests.at(-1).path, "/local/api/state");
+assert.equal(els.local.getAttribute("aria-pressed"), "true");
+assert.equal(els.remote.getAttribute("aria-pressed"), "false");
+assert.ok(old.signal.aborted);
+finishOld({ ok: true, json: async () => ({ ...state, title: "远端旧响应" }) });
+await settle();
+assert.equal(els.title.textContent, state.title);
+console.log("  ok    首次跟随桌面来源，切换后忽略旧响应");
+
+els.vol.fire("input");
+els.seekBar.fire("pointerdown");
+els.seekBar.fire("input");
+let finishBlob;
+reply = () => ({ ok: true, headers: { get: () => "old" },
+  blob: () => new Promise(resolve => { finishBlob = resolve; }) });
+const imageLoad = loadArt();
+await settle();
+assert.equal(requests.at(-1).path, "/local/api/thumbnail");
+reply = () => ({ ok: true, json: async () => ({ ...state, title: "远端曲目" }) });
+widgetSource = "remote";
+intervals.get(500)();
+await settle();
+assert.equal(els.remote.getAttribute("aria-pressed"), "true");
+assert.equal(requests.at(-1).path, "/remote/api/state");
+const count = requests.length;
+els.vol.fire("change");
+els.seekBar.fire("change");
+globalThis.__runTimers();
+finishBlob({ size: 10 });
+await imageLoad;
+await settle();
+assert.equal(requests.length, count);
+assert.ok(els.artImg.hidden);
+assert.equal(els.title.textContent, "远端曲目");
+await els.next.onclick();
+assert.equal(requests.at(-1).path, "/remote/api/cmd");
+assert.equal(requests.at(-1).body, '{"action":"next"}');
+await els.mute.onclick();
+assert.equal(requests.at(-1).path, "/remote/api/volume");
+console.log("  ok    桌面切换后网页自动跟随，旧封面、延迟音量和拖动不会串来源");
+
+reply = () => ({ ok: true, json: async () => ({ present: true, mode: "mediakey", volume: 0.5 }) });
+await els.local.onclick();
+assert.ok(els.play.disabled && els.next.disabled && els.prev.disabled);
+assert.ok(!els.vol.disabled);
+await els.mute.onclick();
+assert.equal(requests.at(-1).path, "/local/api/volume");
+const normalSource = sourceReply;
+sourceReply = () => ({ ok: false, status: 503, text: async () => "请配置远端" });
+await els.remote.onclick();
+assert.equal(els.sourceError.textContent, "请配置远端");
+assert.equal(els.local.getAttribute("aria-pressed"), "true");
+assert.ok(els.play.disabled && !els.vol.disabled);
+sourceReply = normalSource;
+let finishCheck;
+sourceReply = () => new Promise(resolve => { finishCheck = resolve; });
+intervals.get(500)();
+sourceReply = normalSource;
+reply = () => ({ ok: true, json: async () => state });
+await els.remote.onclick();
+finishCheck({ ok: true, json: async () => ({ source: "local" }) });
+await settle();
+assert.equal(els.remote.getAttribute("aria-pressed"), "true");
+assert.equal(els.sourceError.textContent, "");
+console.log("  ok    切换失败保留原来源，旧查询不能覆盖新选择");
+
+widgetSource = "local";
+reply = path => path.startsWith("/remote/")
+  ? { ok: false, status: 409 }
+  : { ok: true, json: async () => state };
+const beforeConflict = requests.length;
+await els.next.onclick();
+await settle();
+assert.deepEqual(requests.slice(beforeConflict).map(r => r.path),
+  ["/remote/api/cmd", "/api/source", "/local/api/state"]);
+assert.equal(els.local.getAttribute("aria-pressed"), "true");
+console.log("  ok    来源冲突时只重新同步，不重放命令");
+
+reply = () => ({ ok: false, status: 401 });
+await poll();
+assert.ok(els.auth.hidden);
+assert.match(els.note.textContent, /重新打开/);
+sessionStorage.setItem("source", "remote");
+openPage(pageUrl, true);
+await settle();
+assert.equal(requests.at(-1).path, "/local/api/state");
+assert.equal(requests.at(-1).headers.Authorization, "Bearer widget");
+console.log("  ok    本地无媒体会话只调音量，远端报错、凭据过期和刷新处理正确");
 
 console.log(failed ? `\n${failed} 个失败` : "\n全部通过");
 process.exit(failed ? 1 : 0);

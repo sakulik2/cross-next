@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub local: bool,
     pub topmost: bool,
     /// 是否接管媒体键（取代 `listen.exe`）。
     pub media_keys: bool,
@@ -22,6 +23,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            local: false,
             // 默认置顶：这个程序存在的理由就是打游戏时用，无边框窗口的游戏会盖住
             // 不置顶的窗口。嫌碍事从右键菜单关掉，或最小化到任务栏。
             topmost: true,
@@ -44,6 +46,7 @@ pub fn path() -> PathBuf {
 pub fn parse(text: &str) -> Settings {
     let d = Settings::default();
     Settings {
+        local: jsonlite::field(text, "desktop_local").as_deref() == Some("true"),
         topmost: jsonlite::field(text, "topmost").map_or(d.topmost, |v| v == "true"),
         media_keys: jsonlite::field(text, "media_keys").map_or(d.media_keys, |v| v == "true"),
         hotkeys: Action::ALL
@@ -60,6 +63,7 @@ pub fn parse(text: &str) -> Settings {
 /// 转义，免得手改出一个引号就把整份文件写坏。
 fn entries(s: &Settings) -> Vec<(String, String)> {
     let mut out = vec![
+        ("desktop_local".to_string(), s.local.to_string()),
         ("topmost".to_string(), s.topmost.to_string()),
         ("media_keys".to_string(), s.media_keys.to_string()),
     ];
@@ -88,6 +92,7 @@ fn fill_missing(text: &str) -> String {
 
 /// 读设置，顺手把旧版 `desktop.json` 并进来（窗口位置不迁移），再把缺的项补写进文件。
 pub fn load() -> Settings {
+    client::merge_legacy("remote.json", &["host", "port", "token"]);
     let keys: Vec<String> = entries(&Settings::default())
         .into_iter()
         .map(|(k, _)| k)
@@ -100,6 +105,17 @@ pub fn load() -> Settings {
         let _ = std::fs::write(path(), &filled);
     }
     parse(&filled)
+}
+
+/// 旧配置默认遥控。没有可用的连接配置时，小组件仍能直接控制本机。
+pub fn remote_config() -> Option<client::Config> {
+    client::load_config()
+        .ok()
+        .filter(|c| !c.host.trim().is_empty())
+}
+
+pub fn save_local(local: bool) {
+    update("desktop_local", &local.to_string());
 }
 
 /// 存「置顶」开关。
@@ -132,6 +148,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut s = Settings {
+            local: true,
             topmost: false,
             media_keys: false,
             ..Default::default()
@@ -151,6 +168,18 @@ mod tests {
         // 用户清空某个键表示「不要这个组合键」，不能读回来又变成默认值。
         let s = parse(r#"{"hotkey_next": ""}"#);
         assert_eq!(s.hotkeys[1], (Action::Next, String::new()));
+    }
+
+    #[test]
+    fn switching_keeps_remote_credentials_and_media_preference() {
+        let text = r#"{"host":"10.0.0.1","port":8771,"token":"abc","media_keys":false}"#;
+        let remote = fill_missing(text);
+        assert!(!parse(&remote).local);
+        let local = jsonlite::set(&remote, "desktop_local", "true");
+        assert!(parse(&local).local);
+        assert!(!parse(&local).media_keys);
+        assert_eq!(fill_missing(&local), local);
+        assert_eq!(jsonlite::set(&local, "desktop_local", "false"), remote);
     }
 
     #[test]

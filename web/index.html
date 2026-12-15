@@ -19,9 +19,11 @@
 
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 
-  html, body { height: 100%; margin: 0; }
+  html, body { margin: 0; }
 
   body {
+    min-height: 100vh;
+    min-height: 100dvh;
     display: grid;
     place-items: center;
     padding: max(20px, env(safe-area-inset-top)) 20px
@@ -29,7 +31,7 @@
     font: 400 16px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
     color: var(--fg);
     background: var(--b);
-    overflow: hidden;
+    overflow-x: hidden;
   }
 
   /* 背景渐变独立成层，这样换色时可以单独淡入淡出，不影响内容。 */
@@ -46,6 +48,8 @@
   }
 
   .card {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
     width: min(100%, 380px);
     display: grid;
     gap: 22px;
@@ -67,7 +71,7 @@
   /* 暂停时封面缩一点，是"正在播放"最直观的视觉反馈。 */
   body:not(.playing) .art { transform: scale(.93); }
 
-  .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .art img:not([hidden]) { width: 100%; height: 100%; object-fit: cover; display: block; }
 
   /* 无封面时的占位符 */
   .art::after {
@@ -83,7 +87,7 @@
   }
   .art.empty::after { opacity: 1; }
 
-  .meta { display: grid; gap: 6px; width: 100%; }
+  .meta { display: grid; gap: 6px; width: 100%; min-width: 0; }
 
   .title {
     font-size: 1.28rem;
@@ -151,6 +155,38 @@
   button svg { width: 24px; height: 24px; fill: currentColor; }
   #play svg { width: 30px; height: 30px; }
 
+  /* 桌面内置页使用同源的两个来源，独立服务端只提供一个。 */
+  .sources { display: none; }
+  [data-desktop] .sources {
+    display: flex;
+    padding: 4px;
+    gap: 3px;
+    border-radius: 28px;
+    background: rgba(0,0,0,.23);
+    box-shadow: inset 0 0 0 1px var(--faint);
+  }
+  .sources button {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    width: 100px;
+    height: 44px;
+    border-radius: 24px;
+    font: 500 .9rem/1 system-ui, "Microsoft YaHei", sans-serif;
+    background: transparent;
+    color: rgba(255,255,255,.8);
+  }
+  .sources button:hover { background: var(--faint); }
+  .sources button[aria-pressed=true] { color: #18181c; background: var(--fg); }
+  .sources svg {
+    width: 17px; height: 17px; fill: none; stroke: currentColor;
+    stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+  }
+  @media (max-height: 740px) {
+    [data-desktop] .card { gap: 14px; }
+    [data-desktop] .art { width: min(70vw, 36vh, 260px); }
+  }
+
   .vol {
     display: flex;
     align-items: center;
@@ -164,6 +200,7 @@
   .vol button svg { width: 20px; height: 20px; }
 
   input[type=range] {
+    min-width: 0;
     flex: 1;
     -webkit-appearance: none;
     appearance: none;
@@ -171,6 +208,7 @@
     background: none;
     cursor: pointer;
   }
+  #seekBar { display: block; width: 100%; margin: 0; }
   input[type=range]::-webkit-slider-runnable-track {
     height: 4px;
     border-radius: 2px;
@@ -248,6 +286,7 @@
     transition: opacity .3s;
   }
   .note:empty { opacity: 0; }
+  #sourceError:empty { display: none; }
 
   /* 无障碍：尊重系统的减少动态偏好 */
   @media (prefers-reduced-motion: reduce) {
@@ -262,6 +301,17 @@
 <div class="bg" id="bg"></div>
 
 <main class="card">
+  <div class="sources" role="group" aria-label="播放来源">
+    <button id="remote" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9a14 14 0 0 1 18 0M6.5 12.5a9 9 0 0 1 11 0M10 16a3.5 3.5 0 0 1 4 0M12 19h.01"/></svg>
+      远端
+    </button>
+    <button id="local" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></svg>
+      本地
+    </button>
+  </div>
+  <div id="sourceError" class="note" role="status"></div>
   <div class="art empty" id="art">
     <img id="artImg" alt="" hidden>
   </div>
@@ -300,7 +350,7 @@
            aria-label="QQ音乐 音量" disabled>
   </div>
 
-  <div class="note" id="note"></div>
+  <div class="note" id="note" role="status"></div>
 
   <!-- token 补填。默认隐藏，401 时出现 —— 否则每次换 token 都得回控制台复制链接。 -->
   <div class="auth" id="auth" hidden>
@@ -315,18 +365,20 @@
 "use strict";
 
 // ---- token ----
-// 首次从 URL 的 ?t= 取，随后存 localStorage 并把它从地址栏抹掉，
-// 免得 token 留在浏览历史里。
-const KEY = "cross-next-token";
+// 独立服务端沿用 ?t=。小组件通过 URL 片段传入本次启动的凭据，只存到当前标签页。
+const desktop = document.body.hasAttribute("data-desktop");
+const KEY = desktop ? "cross-next-desktop-token" : "cross-next-token";
+const storage = desktop ? sessionStorage : localStorage;
 const url = new URL(location.href);
-const fromUrl = url.searchParams.get("t");
+const launch = new URLSearchParams(url.hash.slice(1));
+const fromUrl = desktop ? launch.get("t") : url.searchParams.get("t");
+let source = null;
 if (fromUrl) {
-  localStorage.setItem(KEY, fromUrl);
-  url.searchParams.delete("t");
-  history.replaceState(null, "", url.pathname + url.hash);
+  storage.setItem(KEY, fromUrl);
+  history.replaceState(null, "", url.pathname + (desktop ? "" : url.hash));
 }
 // 不是 const：401 后可以就地补填，不必回控制台复制链接重开页面。
-let token = localStorage.getItem(KEY) || "";
+let token = storage.getItem(KEY) || "";
 
 // 从用户粘贴的东西里取出 token。
 //
@@ -352,6 +404,7 @@ function parseToken(raw) {
 
 const $ = (id) => document.getElementById(id);
 const els = {
+  local: $("local"), remote: $("remote"), sourceError: $("sourceError"),
   bg: $("bg"), art: $("art"), artImg: $("artImg"),
   title: $("title"), artist: $("artist"), note: $("note"),
   play: $("play"), playIcon: $("playIcon"),
@@ -370,17 +423,34 @@ const ICON = {
   muted: "M3 9v6h4l5 5V4L7 9zm16 1.4L17.6 9 16 10.6 14.4 9 13 10.4 14.6 12 13 13.6 14.4 15 16 13.4 17.6 15 19 13.6 17.4 12z",
 };
 
+// 每次切换都作废旧请求，包括已收到响应、还在解码的图片和排队的定时器。
+let connection = new AbortController();
+function later(fn, ms) {
+  const { signal } = connection;
+  return setTimeout(() => { if (!signal.aborted) fn(); }, ms);
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const { signal } = connection;
+  const prefix = source && path !== "/api/source" ? "/" + source : "";
+  const res = await fetch(prefix + path, {
     ...opts,
+    signal,
     headers: { ...(opts.headers || {}), Authorization: "Bearer " + token },
   });
+  if (signal.aborted) throw new Error("来源已切换");
+  if (res.status === 409 && prefix) {
+    // 右键或其他标签页已经切换。只同步来源，绝不重发原命令。
+    syncSource();
+    throw new Error("播放来源已切换");
+  }
   if (res.status === 401) {
+    if (desktop) throw new Error("请从桌面小组件重新打开网页");
     // 不再让用户回控制台重开链接 —— 就地给个输入框。
     askForToken(token ? "token 无效或已更换" : "还没有 token");
     throw new Error("token 无效");
   }
-  if (!res.ok) throw new Error("HTTP " + res.status);
+  if (!res.ok) throw new Error(desktop ? await res.text() : "HTTP " + res.status);
   return res;
 }
 
@@ -553,17 +623,22 @@ function releaseArtUrl(url) {
 
 // 取封面。服务端的 ETag 是图片内容哈希，只有真的换了图才重绘。
 async function loadArt() {
+  const { signal } = connection;
+  const tag = lastTag;
+  const staleArt = () => signal.aborted || tag !== lastTag;
   try {
     const res = await api("/api/thumbnail");
     const etag = res.headers.get("ETag");
     if (etag && etag === artEtag) return; // 同一张图，不必重绘
     const blob = await res.blob();
+    if (staleArt()) return;
     if (!blob.size) throw new Error("空封面");
 
     // 走 fetch 是为了带上 Authorization 头，<img src> 没法带。
     const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = () => {
+      if (staleArt()) { releaseArtUrl(url); return; }
       artEtag = etag;
       els.artImg.src = url;
       els.artImg.hidden = false;
@@ -578,6 +653,7 @@ async function loadArt() {
     img.onerror = () => { releaseArtUrl(url); };
     img.src = url;
   } catch {
+    if (staleArt()) return;
     artEtag = null;
     els.artImg.hidden = true;
     els.art.classList.add("empty");
@@ -585,27 +661,45 @@ async function loadArt() {
   }
 }
 
+function resetPlayer(title, message = "", volumeState = null) {
+  pending = 0;
+  seekDragging = false;
+  track = lastTag = artEtag = null;
+  els.title.textContent = title;
+  els.artist.textContent = "";
+  els.note.textContent = message;
+  els.artImg.hidden = els.seek.hidden = true;
+  els.art.classList.add("empty");
+  releaseArtUrl(artUrl);
+  artUrl = null;
+  applyColors(null);
+  document.body.classList.remove("playing");
+  els.playIcon.setAttribute("d", ICON.play);
+  els.play.disabled = els.next.disabled = els.prev.disabled = true;
+  if (!volumeState) {
+    volDragging = false;
+    els.vol.value = 0;
+  }
+  renderVolume(volumeState || {});
+}
+
 function render(s) {
-  if (s.error) { els.note.textContent = s.error; return; }
+  if (s.error) { resetPlayer("读取播放状态失败", s.error); return; }
 
   if (!s.present) {
-    els.title.textContent = "QQ音乐 未在播放";
-    els.artist.textContent = "";
-    els.note.textContent = "打开 QQ音乐 并播放任意歌曲";
-    els.art.classList.add("empty");
-    els.artImg.hidden = true;
-    els.seek.hidden = true;
-    document.body.classList.remove("playing");
-    lastTag = null;
-    artEtag = null;
-    track = null;
-    applyColors(null);
+    resetPlayer("QQ音乐 未在播放", "打开 QQ音乐 并播放任意歌曲");
+    els.play.disabled = els.next.disabled = els.prev.disabled = source === "local";
     return;
   }
 
+  els.play.disabled = els.next.disabled = els.prev.disabled = false;
   // mediakey 模式：QQ音乐 没注册 SMTC，只能发全局媒体键，读不到任何元数据。
   // 按键仍然有效，所以不该显示成"未连接"，而是明确说明当前的能力边界。
   if (s.mode === "mediakey") {
+    if (source === "local") {
+      resetPlayer("本地 QQ音乐", "未检测到媒体会话，仅可调节音量", s);
+      return;
+    }
     els.title.textContent = "QQ音乐 正在播放";
     els.artist.textContent = "此版本不提供曲目信息";
     els.art.classList.add("empty");
@@ -635,8 +729,9 @@ function render(s) {
     loadArt();
     // SMTC 的缩略图有时比曲目元数据慢一拍，换歌瞬间取到的可能还是上一首的图。
     // 过一会儿再核对一次，内容哈希没变就什么都不做。
-    setTimeout(loadArt, 1200);
-    setTimeout(loadArt, 3000);
+    for (const ms of [1200, 3000]) later(() => {
+      if (s.artTag === lastTag) loadArt();
+    }, ms);
   }
 
   renderSeek(s);
@@ -651,24 +746,32 @@ function render(s) {
   els.note.textContent = notes.join("；");
 }
 
+let polling = false;
 async function poll() {
+  if (polling || (desktop && !source)) return;
+  polling = true;
+  const { signal } = connection;
   try {
     const s = await (await api("/api/state")).json();
-    render(s);
+    if (!signal.aborted) render(s);
   } catch (e) {
-    els.note.textContent = e.message;
+    if (!signal.aborted) resetPlayer("未连接", e.message);
+  } finally {
+    if (!signal.aborted) polling = false;
   }
 }
 
 // ---- 操作 ----
 // 乐观更新：立刻改 UI，不等往返。局域网虽快，但一个来回的迟滞是能感觉到的。
 async function send(action) {
+  if (els.play.disabled) return;
+  const { signal } = connection;
   if (action === "playpause") {
     const playing = !document.body.classList.contains("playing");
     document.body.classList.toggle("playing", playing);
     els.playIcon.setAttribute("d", playing ? ICON.pause : ICON.play);
     pending++;
-    setTimeout(() => { pending--; }, 1200);
+    later(() => { pending = Math.max(0, pending - 1); }, 1200);
   }
 
   try {
@@ -678,20 +781,23 @@ async function send(action) {
       body: JSON.stringify({ action }),
     })).json();
 
+    if (signal.aborted) return;
     // accepted=false 是 QQ音乐 拒绝了命令，如实说，不假装成功。
     els.note.textContent = r.error ? r.error
       : (r.accepted === false ? "QQ音乐 未接受这个操作" : "");
     // 切歌后尽快刷新，别等下一个轮询周期。QQ音乐 更新 SMTC 元数据要些时间，
     // 所以补几次而不是只查一次。
     if (action !== "playpause") {
-      [200, 600, 1400].forEach((ms) => setTimeout(poll, ms));
+      [200, 600, 1400].forEach((ms) => later(poll, ms));
     }
   } catch (e) {
-    els.note.textContent = e.message;
+    if (!signal.aborted) els.note.textContent = e.message;
   }
 }
 
 async function setVolume(level) {
+  if (els.vol.disabled) return;
+  const { signal } = connection;
   try {
     await api("/api/volume", {
       method: "POST",
@@ -699,7 +805,7 @@ async function setVolume(level) {
       body: JSON.stringify({ level }),
     });
   } catch (e) {
-    els.note.textContent = e.message;
+    if (!signal.aborted) els.note.textContent = e.message;
   }
 }
 
@@ -708,6 +814,8 @@ els.next.onclick = () => send("next");
 els.play.onclick = () => send("playpause");
 
 els.mute.onclick = async () => {
+  if (els.mute.disabled) return;
+  const { signal } = connection;
   // 对服务端报告的状态取反，而不是从图标反推 —— 后者在首次渲染前读不到值。
   const want = !muted;
   muted = want;
@@ -719,22 +827,26 @@ els.mute.onclick = async () => {
       body: JSON.stringify({ mute: want }),
     });
   } catch (e) {
-    els.note.textContent = e.message;
+    if (!signal.aborted) els.note.textContent = e.message;
   }
 };
 
 // 拖动时节流发送，松手后补一次终值，避免中途丢最后一个位置。
 let volTimer = null;
 els.vol.addEventListener("input", () => {
+  if (els.vol.disabled) return;
   volDragging = true;
   if (volTimer) return;
-  volTimer = setTimeout(() => {
+  volTimer = later(() => {
     volTimer = null;
     setVolume(els.vol.value / 100);
   }, 120);
 });
 els.vol.addEventListener("change", () => {
+  if (!volDragging) return;
   volDragging = false;
+  clearTimeout(volTimer);
+  volTimer = null;
   setVolume(els.vol.value / 100);
 });
 
@@ -750,19 +862,21 @@ els.seekBar.addEventListener("pointerdown", () => { seekDragging = true; });
 // 延迟一拍是给 change 让路：range 的 change 紧跟 pointerup，它会把 track
 // 乐观更新到新位置。这里先清标志的话，中间那一帧会用旧位置重绘，看着像回跳。
 addEventListener("pointerup", () => {
-  if (seekDragging) setTimeout(() => { seekDragging = false; }, 150);
+  if (seekDragging) later(() => { seekDragging = false; }, 150);
 });
 addEventListener("pointercancel", () => { seekDragging = false; });
 
 els.seekBar.addEventListener("input", () => {
-  if (!track) return;
+  if (!track || els.seekBar.disabled) return;
+  seekDragging = true;
   // 拖动时实时更新时间文字，让用户看到目标位置。
   els.elapsed.textContent = fmtTime((els.seekBar.value / 1000) * track.duration);
   setFill(els.seekBar.value / 1000);
 });
 
 els.seekBar.addEventListener("change", async () => {
-  if (!track) { seekDragging = false; return; }
+  const { signal } = connection;
+  if (!seekDragging || !track || els.seekBar.disabled) { seekDragging = false; return; }
   const position = (els.seekBar.value / 1000) * track.duration;
   // 乐观更新：立刻以新位置为基准，不等服务端确认。
   // 用户主动定位是硬跳，清掉残留的纠偏量。
@@ -775,13 +889,15 @@ els.seekBar.addEventListener("change", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "seek", position }),
     })).json();
+    if (signal.aborted) return;
     els.note.textContent = r.error ? r.error
       : (r.accepted === false ? "QQ音乐 未接受拖动定位" : "");
   } catch (e) {
+    if (signal.aborted) return;
     els.note.textContent = e.message;
   }
   // 拉一次真值纠偏。
-  setTimeout(poll, 400);
+  later(poll, 400);
 });
 
 // 保存补填的 token。先试一次请求再落盘，免得把错的存进去、下次打开还是坏的。
@@ -824,16 +940,74 @@ els.tokenInput.addEventListener("keydown", (e) => {
 
 // 键盘快捷键：桌面上用起来顺手
 addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT") return;
+  if (e.target.tagName === "INPUT" || e.target.tagName === "BUTTON") return;
   const map = { ArrowLeft: "prev", ArrowRight: "next", " ": "playpause" };
   const action = map[e.key];
   if (action) { e.preventDefault(); send(action); }
 });
 
-poll();
+function applySource(next) {
+  if (next === source) return;
+  connection.abort();
+  connection = new AbortController();
+  polling = false;
+  clearTimeout(volTimer);
+  volTimer = null;
+  source = next;
+  els.sourceError.textContent = "";
+  els.remote.setAttribute("aria-pressed", String(source === "remote"));
+  els.local.setAttribute("aria-pressed", String(source === "local"));
+  resetPlayer("正在连接…");
+  return poll();
+}
+
+// 来源只由小组件确认。独立查询，避免远端状态请求超时拖慢切回本机。
+let sourceRequest = null;
+async function syncSource(next) {
+  if (sourceRequest && (!next || sourceRequest.next)) return;
+  const request = sourceRequest = { next };
+  if (next) {
+    els.remote.disabled = els.local.disabled = true;
+    els.sourceError.textContent = "";
+  }
+  try {
+    const res = await api("/api/source", next ? {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: next }),
+    } : {});
+    const current = (await res.json()).source;
+    if (request !== sourceRequest) return;
+    if (current !== "local" && current !== "remote") throw new Error("无法读取桌面端来源");
+    return applySource(current);
+  } catch (e) {
+    if (request !== sourceRequest) return;
+    if (!source) resetPlayer("未连接", e.message);
+    else if (next) els.sourceError.textContent = e.message;
+  } finally {
+    if (request === sourceRequest) {
+      sourceRequest = null;
+      els.remote.disabled = els.local.disabled = false;
+    }
+  }
+}
+
+if (desktop) {
+  els.remote.onclick = () => syncSource("remote");
+  els.local.onclick = () => syncSource("local");
+  resetPlayer("正在连接…");
+  syncSource();
+  setInterval(() => { if (!document.hidden) syncSource(); }, 500);
+} else {
+  poll();
+}
 setInterval(poll, 1000);
 // 标签页切回前台时立刻刷新，不等轮询周期。
-addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (desktop) syncSource();
+  poll();
+});
 </script>
 </body>
 </html>

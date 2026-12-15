@@ -22,10 +22,10 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Result;
 
 /// 封面图最大读取字节数。SMTC 缩略图通常远小于此，设上限只为防意外。
-const MAX_THUMBNAIL: u32 = 8 * 1024 * 1024;
+pub(crate) const MAX_THUMBNAIL: u32 = 8 * 1024 * 1024;
 
 /// 控制通路。SMTC 拿不到会话时自动降级到模拟媒体键。
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     /// 找不到目标，什么都做不了。
     #[default]
@@ -134,6 +134,30 @@ impl Remote {
 
 /// 起媒体线程。`target` 是匹配 AUMID 的子串，不区分大小写。
 pub fn spawn(target: String) -> Remote {
+    spawn_player(Target::Server(target))
+}
+
+/// 小组件和内置网页共用同一个 MTA 线程。本地只匹配 QQ音乐，不抢其它播放器的会话。
+pub fn desktop() -> &'static Remote {
+    static PLAYER: std::sync::OnceLock<Remote> = std::sync::OnceLock::new();
+    PLAYER.get_or_init(|| spawn_player(Target::Local))
+}
+
+enum Target {
+    Server(String),
+    Local,
+}
+
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Self::Server(name) => name,
+            Self::Local => "qqmusic",
+        }
+    }
+}
+
+fn spawn_player(target: Target) -> Remote {
     let (tx, rx) = channel();
     // 心跳线程要往同一个队列里发，所以先克隆一份发送端给媒体线程带走。
     let tx_self = tx.clone();
@@ -166,7 +190,7 @@ fn spawn_heartbeat(tx: Sender<(Command, Sender<Reply>)>) {
 
 fn run(
     rx: Receiver<(Command, Sender<Reply>)>,
-    target: String,
+    target: Target,
     tx_self: Sender<(Command, Sender<Reply>)>,
 ) {
     // MTA：block_on 靠 Condvar 阻塞等待，STA 上会因为缺消息泵而死锁。
@@ -176,13 +200,7 @@ fn run(
     }
 
     // 整个进程生命周期内复用这一个 manager（见模块头注释里的内存泄漏原因）。
-    let manager = match block_on(match SessionManager::RequestAsync() {
-        Ok(op) => op,
-        Err(e) => {
-            drain_with_error(rx, &smtc_error_hint(&e));
-            return;
-        }
-    }) {
+    let manager = match SessionManager::RequestAsync().and_then(block_on) {
         Ok(m) => m,
         Err(e) => {
             drain_with_error(rx, &smtc_error_hint(&e));
@@ -196,13 +214,18 @@ fn run(
 
     // 自带心跳：不能只在浏览器轮询时更新休眠抑制状态 —— 关掉浏览器后状态会冻结在
     // 最后一次的值，若那次是「播放中」，机器就永久不睡了。
-    spawn_heartbeat(tx_self);
+    let server = matches!(target, Target::Server(_));
+    if server {
+        spawn_heartbeat(tx_self);
+    }
 
     for (cmd, reply) in rx {
         let out = match cmd {
             Command::Snapshot => match snapshot(&manager, &target) {
                 Ok(s) => {
-                    awake.set(s.playing);
+                    if server {
+                        awake.set(s.playing);
+                    }
                     Reply::Snapshot(s)
                 }
                 Err(e) => Reply::Error(e.message()),
@@ -218,11 +241,11 @@ fn run(
             Command::Next => transport(&manager, &target, Transport::Next),
             Command::TogglePlayPause => transport(&manager, &target, Transport::Toggle),
             Command::Seek(secs) => seek(&manager, &target, secs),
-            Command::SetVolume(v) => match volume::set_volume(&target, v) {
+            Command::SetVolume(v) => match volume::set_volume(target.name(), v) {
                 Ok(applied) => Reply::Accepted(applied),
                 Err(e) => Reply::Error(e.message()),
             },
-            Command::SetMute(m) => match volume::set_mute(&target, m) {
+            Command::SetMute(m) => match volume::set_mute(target.name(), m) {
                 Ok(applied) => Reply::Accepted(applied),
                 Err(e) => Reply::Error(e.message()),
             },
@@ -255,7 +278,8 @@ fn smtc_error_hint(e: &windows::core::Error) -> String {
     }
 }
 
-enum Transport {
+#[derive(Clone, Copy)]
+pub enum Transport {
     Prev,
     Next,
     Toggle,
@@ -266,7 +290,7 @@ enum Transport {
 /// 刻意不查 `Controls()` 的能力位：实测 QQ音乐 上报不完整（状态为 Opened 时
 /// IsPauseEnabled=false），照能力位禁用按钮会让播放键一直是灰的。直接发命令，
 /// 让应用自己拒绝，把 false 如实回传。
-fn transport(manager: &SessionManager, target: &str, what: Transport) -> Reply {
+fn transport(manager: &SessionManager, target: &Target, what: Transport) -> Reply {
     let session = match find_session(manager, target) {
         Ok(Some((s, _))) => Some(s),
         // 没有任何 SMTC 会话 —— 有些 QQ音乐 版本只接了老的 WM_APPCOMMAND 通路。
@@ -276,7 +300,10 @@ fn transport(manager: &SessionManager, target: &str, what: Transport) -> Reply {
     };
 
     let Some(session) = session else {
-        return media_key_fallback(what);
+        return match target {
+            Target::Server(_) => media_key_fallback(what),
+            Target::Local => Reply::Error("未找到本机 QQ音乐 媒体会话".into()),
+        };
     };
 
     let op = match what {
@@ -315,10 +342,10 @@ fn media_key_fallback(what: Transport) -> Reply {
 
 /// 找目标会话。返回 (会话, 是否命中 target)。
 ///
-/// 先按 AUMID 子串匹配 target；匹配不到就回退到系统当前会话，并把第二个返回值
+/// 先按 AUMID 子串匹配 target。独立服务端匹配不到就回退到系统当前会话，并把第二个返回值
 /// 置 false，让前端能提示"没锁定到 QQ音乐"。
-fn find_session(manager: &SessionManager, target: &str) -> Result<Option<(Session, bool)>> {
-    let needle = target.to_lowercase();
+fn find_session(manager: &SessionManager, target: &Target) -> Result<Option<(Session, bool)>> {
+    let needle = target.name().to_lowercase();
 
     for session in manager.GetSessions()? {
         let aumid = session.SourceAppUserModelId()?.to_string().to_lowercase();
@@ -327,12 +354,17 @@ fn find_session(manager: &SessionManager, target: &str) -> Result<Option<(Sessio
         }
     }
 
-    // GetCurrentSession 在无会话时返回 Err 而非 None。
-    Ok(manager.GetCurrentSession().ok().map(|s| (s, false)))
+    // 只有独立服务端允许回退到系统当前会话。
+    match target {
+        Target::Local => Ok(None),
+        Target::Server(_) => Ok(manager.GetCurrentSession().ok().map(|s| (s, false))),
+    }
 }
 
-fn snapshot(manager: &SessionManager, target: &str) -> Result<Snapshot> {
-    let Some((session, matched)) = find_session(manager, target)? else {
+fn snapshot(manager: &SessionManager, target: &Target) -> Result<Snapshot> {
+    let session = find_session(manager, target)?;
+    let target = target.name();
+    let Some((session, matched)) = session else {
         // 没有 SMTC 会话。但 QQ音乐 可能仍在播 —— 有些版本只接老的
         // WM_APPCOMMAND 通路。用 Core Audio 判断它是否真的在出声：
         // 有音频会话就说明在跑，此时按键仍然可用，只是读不到元数据。
@@ -456,7 +488,7 @@ fn now_ticks() -> i64 {
 }
 
 /// 拖动到指定位置（秒）。
-fn seek(manager: &SessionManager, target: &str, secs: f64) -> Reply {
+fn seek(manager: &SessionManager, target: &Target, secs: f64) -> Reply {
     // 先校验入参，再找会话：参数合法性与播放器在不在没有关系，反过来的话
     // QQ音乐 没开时会用"不支持定位"盖掉真正的原因，排查时容易被误导。
     //
@@ -541,7 +573,7 @@ fn art_tag(snap: &Snapshot) -> String {
 }
 
 /// FNV-1a。够用，且不必为此引依赖。
-fn fnv(bytes: &[u8]) -> String {
+pub(crate) fn fnv(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         hash ^= *b as u64;
@@ -554,8 +586,9 @@ fn fnv(bytes: &[u8]) -> String {
 ///
 /// 刻意不做服务端缓存：SMTC 的缩略图有时比曲目元数据慢一拍，缓存住就再也刷不掉
 /// 那张过期的图了。前端只在换歌时取（外加一次延迟核对），一首歌两次读取而已。
-fn thumbnail(manager: &SessionManager, target: &str) -> Option<(String, Vec<u8>)> {
+fn thumbnail(manager: &SessionManager, target: &Target) -> Option<(String, Vec<u8>)> {
     let (session, _) = find_session(manager, target).ok()??;
+
     let props = block_on(session.TryGetMediaPropertiesAsync().ok()?).ok()?;
 
     let stream = block_on(props.Thumbnail().ok()?.OpenReadAsync().ok()?).ok()?;

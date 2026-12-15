@@ -24,8 +24,9 @@ use crate::pixels::{self, Image, Rgb};
 use crate::settings::{self, Settings};
 use crate::taskbar::{self, Thumbbar};
 use crate::worker::{self, Cmd, Cover, Event, Inbox, WM_APP_EVENTS};
-use cross_next::client::{self, Config};
-use cross_next::{icon, net, ui};
+use cross_next::client::Config;
+use cross_next::media::Transport;
+use cross_next::{http, icon, net, ui};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -350,7 +351,9 @@ fn font(px: i32, weight: i32) -> HFONT {
 
 struct App {
     hwnd: HWND,
-    config: Arc<Mutex<Config>>,
+    web: std::io::Result<String>,
+    /// None 代表本机直连，不经过 HTTP。
+    remote: http::DesktopTarget,
     tx: Sender<Cmd>,
     inbox: Inbox,
 
@@ -394,15 +397,31 @@ impl App {
         }
     }
 
-    fn addr(&self) -> String {
-        let c = self.config.lock().unwrap();
-        format!("{}:{}", c.host, c.port)
+    fn switch(&mut self, remote: Option<Config>) {
+        (self.tx, self.inbox) = worker::spawn(self.hwnd, remote.clone());
+        *self.remote.lock().unwrap() = remote;
+        self.link = Link::Connecting;
+        self.cover = None;
+        self.corr = 0.0;
+        self.pending = None;
+        self.flash = None;
+        self.volume_preview = None;
+        self.wheel = 0;
+        self.pressed = None;
+        self.iconic_dirty = true;
+        self.retune_progress();
     }
 
-    /// 当前该显示的内容：服务端状态，叠上乐观更新与临时提示。
+    /// 当前该显示的内容：播放状态，叠上乐观更新与临时提示。
     fn view(&self) -> (View, Option<f64>) {
         let now = Instant::now();
-        let mut v = model::view(&self.link, &self.addr());
+        let addr = self
+            .remote
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| format!("{}:{}", c.host, c.port));
+        let mut v = model::view(&self.link, addr.as_deref());
         if let Some((g, until)) = self.pending
             && now < until
             && v.enabled
@@ -460,11 +479,11 @@ impl App {
         self.flash = Some((text.into(), Instant::now() + d));
     }
 
-    /// 执行一个操作：发给网络线程，同时做乐观更新。
+    /// 执行一个操作：发给工作线程，同时做乐观更新。
     fn act(&mut self, action: Action) {
         let cmd = match action {
-            Action::Prev => Cmd::Transport("prev"),
-            Action::Next => Cmd::Transport("next"),
+            Action::Prev => Cmd::Transport(Transport::Prev),
+            Action::Next => Cmd::Transport(Transport::Next),
             Action::PlayPause => {
                 let (v, _) = self.view();
                 let flipped = match v.glyph {
@@ -472,7 +491,7 @@ impl App {
                     Glyph::Pause => Glyph::Play,
                 };
                 self.pending = Some((flipped, Instant::now() + OPTIMISTIC));
-                Cmd::Transport("playpause")
+                Cmd::Transport(Transport::Toggle)
             }
             Action::VolumeUp | Action::VolumeDown => {
                 let d = if action == Action::VolumeUp {
@@ -516,11 +535,12 @@ impl App {
         }
     }
 
-    /// 收取网络线程攒下的事件。
+    /// 收取工作线程攒下的事件。
     fn drain(&mut self) {
         let events = std::mem::take(&mut *self.inbox.lock().unwrap());
         for e in events {
             match e {
+                Event::RemoteConfig(c) => *self.remote.lock().unwrap() = Some(c),
                 Event::Link(l) => {
                     // 新快照到来前先算出本地此刻显示的位置，新的 position 通常
                     // 比它略小，直接覆盖就是每秒往回抽一下。同一首歌、播放中、
@@ -753,21 +773,30 @@ pub fn stop_running() -> bool {
     true
 }
 
-/// 建窗口、起网络线程、跑消息循环。窗口关闭时返回。
-pub fn run(config: Config, settings: Settings) -> Result<(), String> {
+/// 建窗口、起工作线程、跑消息循环。窗口关闭时返回。
+pub fn run(settings: Settings) -> Result<(), String> {
     TASKBAR_BUTTON_CREATED.store(
         unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) },
         Ordering::Relaxed,
     );
 
     let hwnd = create(&settings).ok_or("无法创建窗口")?;
-    let config = Arc::new(Mutex::new(config));
-    let (tx, inbox) = worker::spawn(hwnd, Arc::clone(&config));
+    let remote = if settings.local {
+        None
+    } else {
+        settings::remote_config()
+    };
+    let (tx, inbox) = worker::spawn(hwnd, remote.clone());
     let hotkeys = register_hotkeys(hwnd, &settings);
+    let remote = Arc::new(Mutex::new(remote));
+    let handle = hwnd.0 as isize;
 
     let mut app = App {
         hwnd,
-        config,
+        web: http::start_desktop(Arc::clone(&remote), move |local| {
+            request_switch(HWND(handle as *mut _), local)
+        }),
+        remote,
         tx,
         inbox,
         link: Link::Connecting,
@@ -942,15 +971,19 @@ fn sync_media(hwnd: HWND, force: bool) {
         Take(Vec<usize>),
     }
     let step = with(|app| {
-        let host = app.config.lock().unwrap().host.clone();
-        let local = match &app.media.local {
-            Some((h, l)) if *h == host => *l,
-            _ => {
-                let l = hotkey::is_local(&host, &net::private_ipv4s());
-                app.media.local = Some((host, l));
-                l
-            }
-        };
+        let local = app
+            .remote
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|c| match &app.media.local {
+                Some((h, l)) if *h == c.host => *l,
+                _ => {
+                    let l = hotkey::is_local(&c.host, &net::private_ipv4s());
+                    app.media.local = Some((c.host.clone(), l));
+                    l
+                }
+            });
         let m = &mut app.media;
         let why = if !m.enabled {
             Some(MediaWhy::Off)
@@ -1167,14 +1200,68 @@ const MENU_EDIT_KEYS: usize = 4;
 const MENU_RELOAD_KEYS: usize = 5;
 const MENU_QUIT: usize = 6;
 const MENU_MEDIA: usize = 7;
+const MENU_LOCAL: usize = 8;
+const MENU_REMOTE: usize = 9;
+
+const WM_APP_SOURCE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+const SOURCE_OK: isize = 1;
+const SOURCE_UNCONFIGURED: isize = 2;
+const CONFIG_HINT: &str = "请在桌面端 config.json 填写 host 和 token";
+
+/// HTTP 线程只传入选择，窗口线程负责切换工作线程、保存设置和更新热键。
+fn request_switch(hwnd: HWND, local: bool) -> Result<(), &'static str> {
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    let mut result = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_APP_SOURCE,
+            WPARAM(local as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            3000,
+            Some(&mut result),
+        )
+    };
+    match (sent.0 != 0, result as isize) {
+        (true, SOURCE_OK) => Ok(()),
+        (true, SOURCE_UNCONFIGURED) => Err(CONFIG_HINT),
+        _ => Err("桌面端暂时无响应，请重试"),
+    }
+}
+
+fn switch_target(hwnd: HWND, local: bool) -> LRESULT {
+    match with(|app| app.remote.lock().unwrap().is_none()) {
+        Some(current) if current == local => return LRESULT(SOURCE_OK),
+        None => return LRESULT(0),
+        _ => {}
+    }
+    let remote = if local {
+        None
+    } else if let Some(c) = settings::remote_config() {
+        Some(c)
+    } else {
+        with(|app| app.notice(CONFIG_HINT, true));
+        refresh(hwnd);
+        return LRESULT(SOURCE_UNCONFIGURED);
+    };
+    if with(|app| app.switch(remote)).is_none() {
+        return LRESULT(0);
+    }
+    settings::save_local(local);
+    sync_media(hwnd, true);
+    refresh(hwnd);
+    LRESULT(SOURCE_OK)
+}
 
 fn show_menu(hwnd: HWND) {
-    let Some((topmost, hotkeys, media, media_on)) = with(|app| {
+    let Some((topmost, hotkeys, media, media_on, local)) = with(|app| {
         (
             app.topmost,
             app.hotkeys.clone(),
             media_label(&app.media),
             app.media.enabled,
+            app.remote.lock().unwrap().is_none(),
         )
     }) else {
         return;
@@ -1182,12 +1269,22 @@ fn show_menu(hwnd: HWND) {
 
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let Ok(keys) = CreatePopupMenu() else {
+        let Ok(sources) = CreatePopupMenu() else {
             let _ = DestroyMenu(menu);
             return;
         };
         let item = |m: HMENU, flags, id, text: &str| {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
+        };
+        let checked = |on| if on { MF_CHECKED } else { MF_STRING };
+        item(sources, checked(!local), MENU_REMOTE, "远端");
+        item(sources, checked(local), MENU_LOCAL, "本地");
+        item(menu, MF_POPUP, sources.0 as usize, "来源");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let Ok(keys) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            return;
         };
 
         for h in &hotkeys {
@@ -1206,13 +1303,13 @@ fn show_menu(hwnd: HWND) {
         item(keys, MF_STRING, MENU_EDIT_KEYS, "编辑 config.json");
         item(keys, MF_STRING, MENU_RELOAD_KEYS, "重新载入");
 
-        let check = if topmost { MF_CHECKED } else { MF_STRING };
-        item(menu, MF_STRING | check, MENU_TOPMOST, "置顶");
+        item(menu, checked(topmost), MENU_TOPMOST, "置顶");
         item(menu, MF_STRING, MENU_MINIMIZE, "最小化到任务栏");
         item(menu, MF_STRING, MENU_BROWSER, "在浏览器中打开");
         item(menu, MF_POPUP, keys.0 as usize, "组合键");
-        let check = if media_on { MF_CHECKED } else { MF_STRING };
-        item(menu, MF_STRING | check, MENU_MEDIA, &media);
+        if !local {
+            item(menu, checked(media_on), MENU_MEDIA, &media);
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(menu, MF_STRING, MENU_QUIT, "退出");
 
@@ -1238,6 +1335,9 @@ fn show_menu(hwnd: HWND) {
     };
 
     match chosen {
+        MENU_LOCAL | MENU_REMOTE => {
+            switch_target(hwnd, chosen == MENU_LOCAL);
+        }
         MENU_TOPMOST => {
             let Some(on) = with(|app| {
                 app.topmost = !app.topmost;
@@ -1263,7 +1363,14 @@ fn show_menu(hwnd: HWND) {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         },
         MENU_BROWSER => {
-            let Some(url) = with(|app| client::web_url(&app.config.lock().unwrap())) else {
+            let Some(Some(url)) = with(|app| match &app.web {
+                Ok(url) => Some(url.clone()),
+                Err(e) => {
+                    app.notice(format!("无法启动本地网页：{e}"), true);
+                    None
+                }
+            }) else {
+                refresh(hwnd);
                 return;
             };
             unsafe {
@@ -1342,6 +1449,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 
     let handled = match msg {
+        WM_APP_SOURCE => Some(switch_target(hwnd, wparam.0 != 0)),
         WM_APP_EVENTS => {
             with(|app| app.drain());
             // 连接状况可能变了：连不上要放开媒体键，恢复了要拿回来。
@@ -1599,7 +1707,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 .checked_sub(MEDIA_ID as usize)
                 .and_then(|i| hotkey::MEDIA_KEYS.get(i))
             {
-                act(hwnd, *a);
+                // 切到本机时，释放前已经排队的媒体键也不能再转发。
+                if with(|app| app.media.held[id - MEDIA_ID as usize]) == Some(true) {
+                    act(hwnd, *a);
+                }
             } else if let Some(a) = id.checked_sub(1).and_then(|i| Action::ALL.get(i)) {
                 act(hwnd, *a);
             }

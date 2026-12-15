@@ -166,11 +166,6 @@ fn request(
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// 浏览器里打开的完整地址（带 token）。
-pub fn web_url(config: &Config) -> String {
-    format!("http://{}:{}/?t={}", config.host, config.port, config.token)
-}
-
 /// 发一个请求，原样返回状态码与响应体字节。
 ///
 /// `Err` 只表示**传输层**失败（连不上、超时、读写中断）；HTTP 层的 401、404
@@ -245,6 +240,10 @@ pub fn fetch(
         }
     }
 
+    // 网页转发时可以并发拉取封面。服务端最大的响应就是一张缩略图。
+    if content_length > crate::media::MAX_THUMBNAIL as usize {
+        return Err("服务端响应过大".into());
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader

@@ -1,4 +1,4 @@
-//! 网络线程：发命令、轮询状态、拉封面。UI 线程从不碰网络。
+//! 工作线程：发命令、轮询状态、拉封面。UI 线程不等待网络或媒体会话。
 //!
 //! 客户端超时是 2 秒，服务端一断，任何一次请求都可能卡满这么久。放在消息循环里
 //! 就是窗口拖不动、按钮按不下。所以全部收到这一个线程，结果攒进收件箱，再
@@ -7,15 +7,16 @@
 //! 只开一个线程，命令和轮询串行：局域网上一次往返几毫秒，命令最多等一个轮询的
 //! 时间；换来的是没有任何并发问题 —— 封面状态、退避计数都只在这里读写。
 
-use crate::decode;
 use crate::model::{self, Link, Mode};
 use crate::pixels::{self, Image, Rgb};
+use crate::{decode, settings};
 use cross_next::client::{self, Config};
+use cross_next::media::{self, Command, Reply, Transport};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// UI 线程收到它就去收件箱取事件。
@@ -35,8 +36,7 @@ const AFTER_SKIP: [u64; 3] = [200, 600, 1400];
 const ART_MAX: u32 = 400;
 
 pub enum Cmd {
-    /// next / prev / playpause，原样作为 `remote.exe` 的命令名。
-    Transport(&'static str),
+    Transport(Transport),
     /// 相对音量，百分点。
     Volume(i32),
     Mute,
@@ -50,6 +50,7 @@ pub struct Cover {
 }
 
 pub enum Event {
+    RemoteConfig(Config),
     Link(Link),
     /// 封面换了。`None` 表示现在没有封面。
     Cover(Option<Arc<Cover>>),
@@ -59,30 +60,39 @@ pub enum Event {
 
 pub type Inbox = Arc<Mutex<Vec<Event>>>;
 
-/// 起线程。返回发命令的通道和收件箱。
-pub fn spawn(hwnd: HWND, config: Arc<Mutex<Config>>) -> (Sender<Cmd>, Inbox) {
+/// 每次切换都换一对通道。旧请求可能还在等网络超时，不能阻塞新目标或回写旧封面。
+pub fn spawn(hwnd: HWND, remote: Option<Config>) -> (Sender<Cmd>, Inbox) {
     let (tx, rx) = channel();
     let inbox: Inbox = Arc::default();
     let out = Outbox {
         // HWND 不是 Send，跨线程传句柄值本身。
         hwnd: hwnd.0 as isize,
-        inbox: Arc::clone(&inbox),
+        inbox: Arc::downgrade(&inbox),
     };
     std::thread::Builder::new()
-        .name("network".into())
-        .spawn(move || run(rx, config, out))
-        .expect("起网络线程失败");
+        .name("desktop-worker".into())
+        .spawn(move || {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            run(rx, remote, out);
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+        })
+        .expect("起工作线程失败");
     (tx, inbox)
 }
 
 struct Outbox {
     hwnd: isize,
-    inbox: Inbox,
+    inbox: Weak<Mutex<Vec<Event>>>,
 }
 
 impl Outbox {
     fn send(&self, e: Event) {
-        self.inbox.lock().unwrap().push(e);
+        let Some(inbox) = self.inbox.upgrade() else {
+            return;
+        };
+        inbox.lock().unwrap().push(e);
         let hwnd = HWND(self.hwnd as *mut _);
         let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_EVENTS, WPARAM(0), LPARAM(0)) };
     }
@@ -99,10 +109,7 @@ struct Art {
     checks: Vec<Instant>,
 }
 
-fn run(rx: Receiver<Cmd>, config: Arc<Mutex<Config>>, out: Outbox) {
-    // WIC 要 COM。本线程独占，MTA 即可。
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok();
-
+fn run(rx: Receiver<Cmd>, mut remote: Option<Config>, out: Outbox) {
     let mut stamp = config_stamp();
     let mut next_poll = Instant::now();
     let mut extra_polls: Vec<Instant> = Vec::new();
@@ -120,11 +127,13 @@ fn run(rx: Receiver<Cmd>, config: Arc<Mutex<Config>>, out: Outbox) {
 
         match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(first) => {
-                let cfg = config.lock().unwrap().clone();
                 let mut skipped = false;
                 for cmd in coalesce(first, &rx) {
-                    skipped |= matches!(cmd, Cmd::Transport("next" | "prev"));
-                    if let Err(e) = execute(&cfg, &cmd) {
+                    if out.inbox.strong_count() == 0 {
+                        return;
+                    }
+                    skipped |= matches!(cmd, Cmd::Transport(Transport::Next | Transport::Prev));
+                    if let Err(e) = execute(remote.as_ref(), &cmd) {
                         out.send(Event::Notice(e.lines().next().unwrap_or("").to_string()));
                     }
                 }
@@ -151,22 +160,22 @@ fn run(rx: Receiver<Cmd>, config: Arc<Mutex<Config>>, out: Outbox) {
         if poll_due {
             // config.json 改了就换配置 —— 填错 token 后改文件，界面自己恢复，
             // 不用重启。读坏了就继续用旧的。
-            let s = config_stamp();
-            if s != stamp {
-                stamp = s;
-                if let Ok(c) = client::load_config() {
-                    let mut cur = config.lock().unwrap();
-                    // 小组件自己的开关也在这个文件里，改它们不该清掉封面缓存。
-                    if *cur != c {
-                        *cur = c;
-                        // 换了服务端，旧封面不再作数。
-                        art.tag = None;
+            if let Some(cur) = &mut remote {
+                let s = config_stamp();
+                if s != stamp {
+                    stamp = s;
+                    if let Some(c) = settings::remote_config()
+                        && *cur != c
+                    {
+                        *cur = c.clone();
+                        out.send(Event::RemoteConfig(c));
+                        art = Art::default();
+                        out.send(Event::Cover(None));
                     }
                 }
             }
 
-            let cfg = config.lock().unwrap().clone();
-            let link = poll(&cfg);
+            let link = poll(remote.as_ref());
             failures = match link {
                 Link::Unreachable => failures + 1,
                 _ => 0,
@@ -183,10 +192,12 @@ fn run(rx: Receiver<Cmd>, config: Arc<Mutex<Config>>, out: Outbox) {
             out.send(Event::Link(link));
         }
 
+        if out.inbox.strong_count() == 0 {
+            return;
+        }
         if art.checks.iter().any(|t| *t <= now) {
             art.checks.retain(|t| *t > now);
-            let cfg = config.lock().unwrap().clone();
-            fetch_art(&cfg, &mut art, &out);
+            fetch_art(remote.as_ref(), &mut art, &out);
         }
     }
 }
@@ -207,9 +218,47 @@ fn coalesce(first: Cmd, rx: &Receiver<Cmd>) -> Vec<Cmd> {
     out
 }
 
-fn execute(cfg: &Config, cmd: &Cmd) -> Result<(), String> {
+fn local_state() -> Result<media::Snapshot, String> {
+    match media::desktop().call(Command::Snapshot)? {
+        Reply::Snapshot(s) => Ok(s),
+        Reply::Error(e) => Err(e),
+        _ => Err("本机媒体状态不可用".into()),
+    }
+}
+
+fn execute_local(cmd: &Cmd) -> Result<(), String> {
+    let unavailable = "QQ音乐 当前没有音频会话";
+    let command = match cmd {
+        Cmd::Transport(Transport::Prev) => Command::Prev,
+        Cmd::Transport(Transport::Next) => Command::Next,
+        Cmd::Transport(Transport::Toggle) => Command::TogglePlayPause,
+        Cmd::Volume(0) => return Ok(()),
+        Cmd::Volume(delta) => {
+            Command::SetVolume(local_state()?.volume.ok_or(unavailable)? + *delta as f32 / 100.0)
+        }
+        Cmd::Mute => Command::SetMute(!local_state()?.muted.ok_or(unavailable)?),
+    };
+    match media::desktop().call(command)? {
+        Reply::Accepted(true) => Ok(()),
+        Reply::Error(e) => Err(e),
+        _ => Err("QQ音乐 未接受这个操作".into()),
+    }
+}
+
+fn action_name(action: Transport) -> &'static str {
+    match action {
+        Transport::Next => "next",
+        Transport::Prev => "prev",
+        Transport::Toggle => "playpause",
+    }
+}
+
+fn execute(remote: Option<&Config>, cmd: &Cmd) -> Result<(), String> {
+    let Some(cfg) = remote else {
+        return execute_local(cmd);
+    };
     let args: Vec<String> = match cmd {
-        Cmd::Transport(a) => vec![(*a).into()],
+        Cmd::Transport(a) => vec![action_name(*a).into()],
         Cmd::Volume(0) => return Ok(()),
         Cmd::Volume(d) => vec!["vol".into(), format!("{d:+}")],
         Cmd::Mute => vec!["mute".into()],
@@ -217,7 +266,13 @@ fn execute(cfg: &Config, cmd: &Cmd) -> Result<(), String> {
     client::dispatch(cfg, &args)
 }
 
-fn poll(cfg: &Config) -> Link {
+fn poll(remote: Option<&Config>) -> Link {
+    let Some(cfg) = remote else {
+        return match local_state() {
+            Ok(s) => Link::Ok(s.into()),
+            Err(e) => Link::Failed(e),
+        };
+    };
     match client::fetch(cfg, "GET", "/api/state", None) {
         Err(_) => Link::Unreachable,
         Ok((401, _)) => Link::Unauthorized,
@@ -249,13 +304,19 @@ fn track_art(art: &mut Art, s: &model::State, now: Instant, out: &Outbox) {
     }
 }
 
-fn fetch_art(cfg: &Config, art: &mut Art, out: &Outbox) {
-    let bytes = match client::fetch(cfg, "GET", "/api/thumbnail", None) {
-        Ok((200, b)) if !b.is_empty() => Some(b),
-        // 404 = 这首没有封面。
-        Ok(_) => None,
-        // 传输失败：这次核对作废，不改变现状。
-        Err(_) => return,
+fn fetch_art(remote: Option<&Config>, art: &mut Art, out: &Outbox) {
+    let bytes = match remote {
+        None => match media::desktop().call(Command::Thumbnail) {
+            Ok(Reply::Thumbnail(image)) => image.map(|(_, bytes)| bytes),
+            _ => return,
+        },
+        Some(cfg) => match client::fetch(cfg, "GET", "/api/thumbnail", None) {
+            Ok((200, b)) if !b.is_empty() => Some(b),
+            // 404 = 这首没有封面。
+            Ok(_) => None,
+            // 传输失败：这次核对作废，不改变现状。
+            Err(_) => return,
+        },
     };
 
     let hash = bytes.as_deref().map(fnv);
@@ -301,7 +362,7 @@ mod tests {
         coalesce(first, &rx)
             .iter()
             .map(|c| match c {
-                Cmd::Transport(a) => a.to_string(),
+                Cmd::Transport(a) => action_name(*a).to_string(),
                 Cmd::Volume(d) => format!("vol{d:+}"),
                 Cmd::Mute => "mute".into(),
             })
@@ -315,13 +376,16 @@ mod tests {
                 Cmd::Volume(5),
                 Cmd::Volume(5),
                 Cmd::Volume(-5),
-                Cmd::Transport("next"),
+                Cmd::Transport(Transport::Next),
                 Cmd::Volume(5)
             ]),
             ["vol+5", "next", "vol+5"]
         );
         assert_eq!(
-            drain(vec![Cmd::Transport("next"), Cmd::Transport("next")]),
+            drain(vec![
+                Cmd::Transport(Transport::Next),
+                Cmd::Transport(Transport::Next)
+            ]),
             ["next", "next"]
         );
         assert_eq!(drain(vec![Cmd::Mute]), ["mute"]);
