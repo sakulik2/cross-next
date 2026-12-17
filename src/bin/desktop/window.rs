@@ -54,17 +54,17 @@ use windows::Win32::UI::Shell::{ShellExecuteW, THBN_CLICKED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, HMENU,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SPI_GETWORKAREA, SW_MINIMIZE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_ERASEBKGND, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON,
+    SPI_GETWORKAREA, SW_MINIMIZE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_ERASEBKGND,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -911,6 +911,20 @@ fn create(settings: &Settings) -> Option<HWND> {
     }
 }
 
+fn set_z_order(hwnd: HWND, after: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// 主屏工作区右下角。位置不持久化，每次启动都从这里开始，拖到哪算哪。
 fn initial_position() -> (i32, i32) {
     let mut work = RECT::default();
@@ -1345,18 +1359,7 @@ fn show_menu(hwnd: HWND) {
             }) else {
                 return;
             };
-            let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            set_z_order(hwnd, if on { HWND_TOPMOST } else { HWND_NOTOPMOST });
             settings::save_topmost(on);
         }
         MENU_MINIMIZE => unsafe {
@@ -1609,7 +1612,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONDOWN => {
             let (x, y) = (loword(lparam.0 as usize), hiword(lparam.0 as usize));
-            with(|app| {
+            let raise = with(|app| {
                 let enabled = app.view().0.enabled;
                 let hit = app
                     .layout()
@@ -1633,7 +1636,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         },
                     ));
                 }
+                !app.topmost
             });
+            // MA_NOACTIVATE 也阻止了系统自动前移窗口。按下时就提到普通窗口最前，
+            // 这样拖动时也看得见，焦点仍留给原来的窗口。
+            if raise == Some(true) {
+                set_z_order(hwnd, HWND_TOP);
+            }
             unsafe {
                 SetCapture(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
