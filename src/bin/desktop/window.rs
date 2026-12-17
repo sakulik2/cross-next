@@ -2,9 +2,8 @@
 //!
 //! 窗口样式是实测过的组合（一次性探针，在本机 Win11 上跑）：
 //!
-//! - `WS_EX_NOACTIVATE`：点它**不抢前台**。无边框窗口模式的游戏开着时点一下小组件，
-//!   游戏不会失去焦点、不会松开鼠标捕获。探针里点击前后前台窗口句柄不变。
-//!   系统仍会发一个 `WM_ACTIVATE`，所以 `WM_MOUSEACTIVATE` 再显式答 `MA_NOACTIVATE`。
+//! - 置顶时用 `WS_EX_NOACTIVATE`，并显式回复 `MA_NOACTIVATE`，左键不抢游戏焦点。
+//!   取消置顶后恢复系统的点击激活。后台窗口只靠 `HWND_TOP` 不一定能移到前台窗口上方。
 //! - `WS_EX_APPWINDOW`：NOACTIVATE 窗口默认**不上任务栏**，要靠它强制出现 ——
 //!   缩略图按钮挂在任务栏按钮上，没有任务栏按钮就什么都没有。
 //! - `WS_MINIMIZEBOX | WS_SYSMENU`：没有标题栏也得带上，点任务栏按钮才会最小化/还原。
@@ -53,18 +52,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{ShellExecuteW, THBN_CLICKED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, HMENU,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON,
-    SPI_GETWORKAREA, SW_MINIMIZE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_ERASEBKGND,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXICON,
+    SM_CXSMICON, SPI_GETWORKAREA, SW_MINIMIZE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_ERASEBKGND, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -380,7 +380,6 @@ struct App {
     drag: Option<(POINT, POINT)>,
     tracking: bool,
 
-    topmost: bool,
     hotkeys: Vec<HotkeyStatus>,
     media: MediaKeys,
     res: Option<Res>,
@@ -811,7 +810,6 @@ pub fn run(settings: Settings) -> Result<(), String> {
         pressed: None,
         drag: None,
         tracking: false,
-        topmost: settings.topmost,
         hotkeys,
         media: MediaKeys {
             enabled: settings.media_keys,
@@ -860,13 +858,9 @@ fn create(settings: &Settings) -> Option<HWND> {
             return None;
         }
 
-        let mut ex = WS_EX_NOACTIVATE | WS_EX_APPWINDOW;
-        if settings.topmost {
-            ex |= WS_EX_TOPMOST;
-        }
         let (x, y) = initial_position();
         let hwnd = CreateWindowExW(
-            ex,
+            WS_EX_APPWINDOW,
             CLASS,
             w!("cross-next"),
             WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
@@ -880,6 +874,9 @@ fn create(settings: &Settings) -> Option<HWND> {
             None,
         )
         .ok()?;
+        if settings.topmost {
+            set_topmost(hwnd, true);
+        }
 
         // 尺寸要按窗口所在显示器的 DPI 算，所以先建在目标位置，再定大小。
         let (w, h) = Layout {
@@ -911,8 +908,20 @@ fn create(settings: &Settings) -> Option<HWND> {
     }
 }
 
-fn set_z_order(hwnd: HWND, after: HWND) {
+fn ex_style(hwnd: HWND) -> WINDOW_EX_STYLE {
+    WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32)
+}
+
+fn set_topmost(hwnd: HWND, on: bool) {
+    // 置顶层级由 SetWindowPos 切换，是否允许点击激活也要一起切换，保留其他扩展样式。
+    let style = ex_style(hwnd);
+    let (style, after) = if on {
+        (style | WS_EX_NOACTIVATE, HWND_TOPMOST)
+    } else {
+        (style & !WS_EX_NOACTIVATE, HWND_NOTOPMOST)
+    };
     unsafe {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style.0 as i32);
         let _ = SetWindowPos(
             hwnd,
             Some(after),
@@ -920,7 +929,7 @@ fn set_z_order(hwnd: HWND, after: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }
@@ -1269,9 +1278,9 @@ fn switch_target(hwnd: HWND, local: bool) -> LRESULT {
 }
 
 fn show_menu(hwnd: HWND) {
-    let Some((topmost, hotkeys, media, media_on, local)) = with(|app| {
+    let topmost = ex_style(hwnd).contains(WS_EX_TOPMOST);
+    let Some((hotkeys, media, media_on, local)) = with(|app| {
         (
-            app.topmost,
             app.hotkeys.clone(),
             media_label(&app.media),
             app.media.enabled,
@@ -1329,8 +1338,7 @@ fn show_menu(hwnd: HWND) {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        // TrackPopupMenu 要求调用方是前台窗口，否则点别处菜单不消失。这会让游戏
-        // 暂时失去焦点 —— 右键菜单是有意的操作，可以接受；左键点按钮则不会。
+        // TrackPopupMenu 要求调用方是前台窗口，否则点别处菜单不消失。置顶时也一样。
         let _ = SetForegroundWindow(hwnd);
         let chosen = TrackPopupMenu(
             menu,
@@ -1353,14 +1361,8 @@ fn show_menu(hwnd: HWND) {
             switch_target(hwnd, chosen == MENU_LOCAL);
         }
         MENU_TOPMOST => {
-            let Some(on) = with(|app| {
-                app.topmost = !app.topmost;
-                app.topmost
-            }) else {
-                return;
-            };
-            set_z_order(hwnd, if on { HWND_TOPMOST } else { HWND_NOTOPMOST });
-            settings::save_topmost(on);
+            set_topmost(hwnd, !topmost);
+            settings::save_topmost(!topmost);
         }
         MENU_MINIMIZE => unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -1530,8 +1532,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             Some(LRESULT(0))
         }
 
-        // 点击不激活：见模块头注释。
-        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        // 只在置顶时阻止激活。普通窗口交给 DefWindowProc，第一次点击也能操作按钮。
+        WM_MOUSEACTIVATE if ex_style(hwnd).contains(WS_EX_TOPMOST) => {
+            Some(LRESULT(MA_NOACTIVATE as isize))
+        }
 
         WM_SETCURSOR => {
             let over = with(|app| {
@@ -1612,7 +1616,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONDOWN => {
             let (x, y) = (loword(lparam.0 as usize), hiword(lparam.0 as usize));
-            let raise = with(|app| {
+            with(|app| {
                 let enabled = app.view().0.enabled;
                 let hit = app
                     .layout()
@@ -1636,13 +1640,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         },
                     ));
                 }
-                !app.topmost
             });
-            // MA_NOACTIVATE 也阻止了系统自动前移窗口。按下时就提到普通窗口最前，
-            // 这样拖动时也看得见，焦点仍留给原来的窗口。
-            if raise == Some(true) {
-                set_z_order(hwnd, HWND_TOP);
-            }
             unsafe {
                 SetCapture(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1820,6 +1818,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpinned_widget_accepts_the_first_click_and_activates() {
+        use windows::Win32::UI::WindowsAndMessaging::{HTCLIENT, MA_ACTIVATE, SendMessageW};
+
+        // 只建隐藏窗口。直接发 WM_LBUTTONDOWN 会跳过系统决定是否激活的这一步。
+        let hwnd = create(&Settings {
+            topmost: false,
+            ..Settings::default()
+        })
+        .unwrap();
+        let check = |pinned| {
+            let style = ex_style(hwnd);
+            assert!(style.contains(WS_EX_APPWINDOW));
+            assert_eq!(style.contains(WS_EX_TOPMOST), pinned);
+            assert_eq!(style.contains(WS_EX_NOACTIVATE), pinned);
+            let result = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEACTIVATE,
+                    Some(WPARAM(hwnd.0 as usize)),
+                    Some(LPARAM(((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize)),
+                )
+            };
+            let expected = if pinned { MA_NOACTIVATE } else { MA_ACTIVATE };
+            assert_eq!(result, LRESULT(expected as isize));
+        };
+        check(false);
+        set_topmost(hwnd, true);
+        check(true);
+        set_topmost(hwnd, false);
+        check(false);
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
 
     #[test]
     fn layout_scales_and_hits() {
